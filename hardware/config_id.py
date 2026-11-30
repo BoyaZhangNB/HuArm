@@ -9,7 +9,7 @@ portHandler.setBaudRate(1_000_000)
 
 print(SMS_STS_ID)
 
-OLD, NEW = 1, 5
+OLD, NEW = 6, 1
 packetHandler.unLockEprom(OLD)
 packetHandler.write1ByteTxRx(OLD, SMS_STS_ID, NEW)
 packetHandler.LockEprom(NEW)

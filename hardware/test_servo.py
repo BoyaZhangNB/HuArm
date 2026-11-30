@@ -14,6 +14,8 @@ for sid in range(1, 20):
     if result == COMM_SUCCESS:
         print(f"Found servo ID {sid}, model {model}")
 
+exit(0)
+
 ADDR_PRESENT_POSITION = 56
 ADDR_PRESENT_LOAD = 60
 ADDR_PRESENT_CURRENT = 69

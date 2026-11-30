@@ -91,7 +91,8 @@ final class TeleopViewModel: ObservableObject {
             x: pos.x,
             y: pos.y,
             z: pos.z,
-            torque: torque
+            torque: torque,
+            heading: arManager.heading
         )
         guard let data = packet.encoded() else { return }
         udpClient.send(data)

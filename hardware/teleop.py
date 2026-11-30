@@ -1,0 +1,481 @@
+"""hardware/teleop.py -- teleoperate the real HuArm (STS3215 servos) from the phone.
+
+Same operator protocol as the simulated `teleop.py` at the repo root (its
+UDPReceiver/TCPReceiver are reused; the UDP one also reads `heading`):
+
+    PositionPacket (UDP):  {"x": float, "y": float, "z": float, "torque": float, "heading": float}
+    ControlPacket  (TCP):  {"reset": bool, "collect": bool}   newline-delimited
+
+(x, y, z) is an end-effector displacement relative to where the EE was when
+`reset` last arrived. Only the phone's yaw at reset affects the axes: x/y/z come
+from ARKit's gravity-aligned frame (tilt never enters), and (x, z) is rotated
+by -heading, the phone's yaw captured at the last reset, so "forward" is
+wherever the phone's top edge pointed when reset was pressed (see
+`level_offset`). Packets without `heading` (older app) are treated as heading 0. Each loop it is solved with the same damped-least-squares
+IK (`utils.jacobian_ik`) on the `huarm/arm_v2.xml` kinematics into the five arm
+joint angles, which are converted to encoder ticks and sent to the servos as
+position targets in one sync-write.
+
+Differences from the sim version:
+  - No physics: the arm is the real thing. `reset` does not teleport anything;
+    it re-reads the servos and re-arms the (x, y, z) origin at the current
+    EE position.
+  - No jumps: the EE target is anchored at the arm's current position on
+    every reset *and* whenever the position stream resumes after a gap
+    (--stale-after), using the phone's offset at that moment as zero. The
+    target is then low-pass filtered (--smooth-tau) and speed-limited
+    (--max-ee-speed) before IK. While the stream is stopped the arm holds.
+  - `torque` is ignored. The bow_frog_hinge servo (ID 3) is position-controlled
+    and its range has not been measured yet, so it is held at its centre.
+  - `collect` records measured/commanded joint angles and raw ticks per step
+    (see `Recorder`), not ErhuEnv observations.
+
+Servo calibration (where joint angle 0, the straight-link XML pose, sits in
+each servo's measured sweep) lives in `JOINTS` below; see hardware/README.md
+for how it was derived.
+
+Usage (from the repo root or hardware/):
+    python hardware/teleop.py                 # teleop
+    mjpython hardware/teleop.py --monitor     # torque OFF, print + mirror joint angles in MuJoCo (check SIGNs)
+    python hardware/teleop.py --home          # move to the all-zero pose first
+"""
+
+import argparse
+import math
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+import mujoco
+import mujoco.viewer
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent.parent
+# Put the repo root ahead of hardware/ so `import teleop` resolves to the sim
+# teleop.py, not this file.
+sys.path.insert(0, str(ROOT))
+from teleop import TCPReceiver, UDPReceiver as _SimUDPReceiver  # noqa: E402
+from utils import jacobian_ik  # noqa: E402
+from scservo_sdk import COMM_SUCCESS, PortHandler, sms_sts  # noqa: E402
+
+TICKS = 4096
+RAD_PER_TICK = 2 * math.pi / TICKS
+SMS_STS_TORQUE_ENABLE = 40
+TICKS_PER_DEG = TICKS / 360
+STOP_MARGIN = 30  # ticks (~2.6 deg) kept clear of each measured hard stop, so the servo never stalls on it
+
+
+@dataclass(frozen=True)
+class Joint:
+    """Calibration of one servo.
+
+    `lo`/`hi` is the measured hand sweep in ticks (hard stop to hard stop).
+    For a sweep that wraps through 0/4095, `hi` is unwrapped past 4095
+    (servo 1: 3709 .. 1726 + 4096).
+
+    Where zero (the straight-link XML pose) sits inside that sweep:
+      anchor=None          -> the middle of the sweep. Used when the XML range
+                              is symmetric and matches the measured span.
+      anchor=("max", deg)  -> the stop at the joint's positive end is the XML
+      anchor=("min", deg)     upper/lower limit `deg`; zero is measured from it.
+    Which raw end is the "max" end depends on `sign`, so a wrong sign puts
+    zero in a very different place -- the straight pose then reads far from
+    0 deg in --monitor, which is how sign errors get caught.
+    """
+    name: str               # MJCF joint name in huarm/arm_v2.xml
+    sid: int                # servo ID on the bus
+    lo: int
+    hi: int
+    sign: int = 1           # +1 if increasing ticks = increasing MJCF angle (all arm joints are -1, verified with --monitor)
+    anchor: tuple | None = None
+
+    @property
+    def zero(self) -> float:
+        """Unwrapped tick at joint angle 0."""
+        if self.anchor is None:
+            return (self.lo + self.hi) / 2
+        end, deg = self.anchor
+        stop = self.hi if (end == "max") == (self.sign > 0) else self.lo
+        return stop - self.sign * deg * TICKS_PER_DEG
+
+    def command_range(self) -> tuple[int, int]:
+        """Unwrapped ticks we are willing to command: the measured sweep minus
+        STOP_MARGIN, and -- for a sweep that wraps -- only the piece on the
+        same side of 0/4095 as zero. A position-mode servo given 4000 while
+        at 100 turns the long way round (through 2048), which for a wrapping
+        joint is through its blocked side."""
+        lo, hi = self.lo + STOP_MARGIN, self.hi - STOP_MARGIN
+        base = (int(self.zero) // TICKS) * TICKS
+        return max(lo, base), min(hi, base + TICKS - 1)
+
+
+# Measured sweep (hardware/plot_positions.py), servo IDs base -> tip:
+#   ID 1: 0-1726 + 3709-4095 (wraps)  ID 2: 36-2892  ID 4: 800-2796
+#   ID 5: 521-3066                     ID 6: 318-3742  ID 3: 1998 only
+# See hardware/README.md for why each joint is calibrated the way it is.
+JOINTS = (
+    Joint("joint1", 1, 3709, 1726 + TICKS, sign=-1),  # 185.8 deg vs XML +-90: symmetric
+    Joint("joint2", 2, 36, 2892, sign=-1, anchor=("max", 55.0)),    # 251.1 deg vs XML -180..55
+    Joint("joint5", 4, 800, 2796, sign=-1, anchor=("min", -10.0)),  # 175.5 deg vs XML -10..112
+    Joint("joint3", 5, 521, 3066, sign=-1),           # 223.8 deg vs XML +-110: symmetric
+    Joint("joint4", 6, 318, 3742, sign=-1),           # 301.0 deg vs XML +-150: symmetric
+)
+FROG = Joint("bow_frog_hinge", 3, 1998, 1998)       # not swept; held here
+FROG_HOLD = 1998
+
+
+def ticks_to_rad(j: Joint, ticks: int) -> float:
+    # Unwrap the raw reading to the copy nearest the middle of the sweep, not
+    # nearest zero: joint2's range reaches past -180 deg from its zero.
+    mid = (j.lo + j.hi) / 2
+    u = mid + (ticks - mid + TICKS / 2) % TICKS - TICKS / 2
+    return j.sign * (u - j.zero) * RAD_PER_TICK
+
+
+def rad_to_ticks(j: Joint, q: float) -> int:
+    lo, hi = j.command_range()
+    u = np.clip(j.zero + j.sign * q / RAD_PER_TICK, lo, hi)
+    return int(round(u)) % TICKS
+
+
+def joint_limits_rad(j: Joint) -> tuple[float, float]:
+    lo, hi = j.command_range()
+    a, b = (j.sign * (t - j.zero) * RAD_PER_TICK for t in (lo, hi))
+    return min(a, b), max(a, b)
+
+
+
+class UDPReceiver(_SimUDPReceiver):
+    """The sim PositionPacket receiver, also keeping the phone's reset heading
+    and the (monotonic) time each packet arrived, so the control loop can tell
+    a live stream from the last packet of one that has stopped."""
+
+    @staticmethod
+    def parse(pkt: dict) -> dict:
+        out = _SimUDPReceiver.parse(pkt)
+        out["heading"] = float(pkt.get("heading", 0.0))
+        out["t_rx"] = time.monotonic()
+        return out
+
+
+def level_offset(pkt: dict) -> np.ndarray:
+    """Phone displacement in the yaw-at-reset frame, ARKit axes (x right,
+    y up, -z forward). ARKit's world frame is already gravity-aligned, so
+    rotating (x, z) about +y by -heading leaves only the phone's yaw at the
+    last reset: the phone's tilt, and its yaw since reset, never change the
+    axes."""
+    c, s = math.cos(pkt["heading"]), math.sin(pkt["heading"])
+    x, y, z = pkt["x"], pkt["y"], pkt["z"]
+    return np.array([c * x - s * z, y, s * x + c * z])
+
+class Arm:
+    def __init__(self, port: str, baud: int, speed: int, acc: int):
+        self.port = PortHandler(port)
+        self.ph = sms_sts(self.port)
+        if not self.port.openPort():
+            raise SystemExit(f"Failed to open {port}")
+        self.port.setBaudRate(baud)
+        self.speed, self.acc = speed, acc
+        missing = [j.sid for j in (*JOINTS, FROG) if self.ph.ping(j.sid)[1] != COMM_SUCCESS]
+        if missing:
+            self.close()
+            raise SystemExit(f"Servo(s) {missing} not responding on {port}")
+
+    def read_ticks(self) -> list[int]:
+        out = []
+        for j in JOINTS:
+            pos, res, _ = self.ph.ReadPos(j.sid)
+            if res != COMM_SUCCESS:
+                raise RuntimeError(f"read failed on servo {j.sid}")
+            out.append(pos)
+        return out
+
+    def read_q(self) -> np.ndarray:
+        return np.array([ticks_to_rad(j, t) for j, t in zip(JOINTS, self.read_ticks())])
+
+    def write_ticks(self, ticks):
+        gsw = self.ph.groupSyncWrite
+        gsw.clearParam()
+        for j, t in zip(JOINTS, ticks):
+            self.ph.SyncWritePosEx(j.sid, int(t), self.speed, self.acc)
+        self.ph.SyncWritePosEx(FROG.sid, FROG_HOLD, self.speed, self.acc)
+        gsw.txPacket()
+
+    def torque(self, on: bool):
+        for j in (*JOINTS, FROG):
+            self.ph.write1ByteTxRx(j.sid, SMS_STS_TORQUE_ENABLE, int(on))
+
+    def close(self):
+        self.port.closePort()
+
+
+class Kinematics:
+    """arm_v2.xml forward kinematics + IK, with the IK joint ranges narrowed
+    to what the hardware can actually be commanded to."""
+
+    def __init__(self, xml: Path):
+        self.model = mujoco.MjModel.from_xml_path(str(xml))
+        self.data = mujoco.MjData(self.model)
+        self.names = [j.name for j in JOINTS]
+        self.qadr = []
+        for j in JOINTS:
+            jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, j.name)
+            sim_lo, sim_hi = self.model.jnt_range[jid]
+            hw_lo, hw_hi = joint_limits_rad(j)
+            lo, hi = max(sim_lo, hw_lo), min(sim_hi, hw_hi)
+            if lo >= hi:
+                raise SystemExit(f"{j.name}: sim range and servo range do not overlap -- check SIGN/centre")
+            self.model.jnt_range[jid] = (lo, hi)
+            self.model.jnt_limited[jid] = 1
+            self.qadr.append(self.model.jnt_qposadr[jid])
+        self.ee = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, "end_effector")
+
+    def limits(self):
+        return [tuple(self.model.jnt_range[self.model.joint(n).id]) for n in self.names]
+
+    def fk(self, q) -> np.ndarray:
+        self.data.qpos[self.qadr] = q
+        mujoco.mj_kinematics(self.model, self.data)
+        return self.data.xpos[self.ee].copy()
+
+    def ik(self, q_seed, target) -> np.ndarray:
+        self.data.qpos[self.qadr] = q_seed
+        jacobian_ik(self.model, self.data, [("end_effector", np.zeros(3), 1.0)], target,
+                    self.names, max_iters=20, damping=1e-2, step_clip=0.05, tol=1e-4)
+        return self.data.qpos[self.qadr].copy()
+
+
+class Recorder:
+    """One .npz per collected episode."""
+
+    KEYS = ("t", "q_meas", "q_cmd", "ticks_meas", "ticks_cmd", "ee_target", "ee_origin", "operator")
+
+    def __init__(self, out_dir: Path):
+        self.out_dir, self.buf = out_dir, None
+
+    @property
+    def active(self):
+        return self.buf is not None
+
+    def start(self):
+        self.buf = {k: [] for k in self.KEYS}
+        print("[collect] recording started")
+
+    def log(self, **kw):
+        if self.active:
+            for k in self.KEYS:
+                self.buf[k].append(np.asarray(kw[k]))
+
+    def stop_and_save(self):
+        if not self.active:
+            return
+        buf, self.buf = self.buf, None
+        if not buf["t"]:
+            print("[collect] stopped -- 0 steps, nothing saved")
+            return
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        fname = self.out_dir / f"hw_demo_{datetime.now():%Y%m%d_%H%M%S_%f}.npz"
+        np.savez_compressed(fname, **{k: np.stack(v) for k, v in buf.items()},
+                            servo_ids=[j.sid for j in JOINTS], joint_names=[j.name for j in JOINTS])
+        print(f"[collect] stopped -- saved {len(buf['t'])} steps to {fname}")
+
+
+def monitor(arm: Arm, kin: Kinematics, viewer: bool = True):
+    """Torque off; print joint angles and mirror them in a MuJoCo viewer, so
+    each SIGN / zero can be checked against the model by moving the arm by hand.
+
+    The viewer shows kinematics only (no physics is stepped). The bow frog
+    hinge is drawn at 0 since servo 3 is not calibrated. On macOS the passive
+    viewer needs the script to be run with `mjpython` instead of `python`."""
+    arm.torque(False)
+    print("Torque OFF. Move joints by hand; Ctrl-C (or close the viewer) to quit.")
+
+    vis_data = mujoco.MjData(kin.model)
+    if viewer:
+        try:
+            handle = mujoco.viewer.launch_passive(kin.model, vis_data)
+        except RuntimeError as e:  # macOS without mjpython
+            raise SystemExit(f"{e}\nRun with `mjpython hardware/teleop.py --monitor`, or add --no-viewer.")
+    else:
+        handle = None
+
+    try:
+        while handle is None or handle.is_running():
+            q = arm.read_q()
+            ee = kin.fk(q)
+            print("  ".join(f"{j.name}={math.degrees(a):7.1f}°" for j, a in zip(JOINTS, q)),
+                  f"| EE {ee.round(3)}", end="\r", flush=True)
+            if handle is not None:
+                with handle.lock():
+                    vis_data.qpos[kin.qadr] = q
+                    mujoco.mj_kinematics(kin.model, vis_data)
+                handle.sync()
+            time.sleep(0.03)
+    finally:
+        if handle is not None:
+            handle.close()
+
+
+def move_smooth(arm: Arm, q_from, q_to, duration=3.0, rate=50):
+    n = max(1, int(duration * rate))
+    for i in range(1, n + 1):
+        q = q_from + (q_to - q_from) * (i / n)
+        arm.write_ticks([rad_to_ticks(j, a) for j, a in zip(JOINTS, q)])
+        time.sleep(1 / rate)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--port", default="/dev/cu.usbmodem5B910265991")
+    p.add_argument("--baud", type=int, default=1_000_000)
+    p.add_argument("--xml", default=str(ROOT / "huarm/arm_v2.xml"))
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--udp-port", type=int, default=5005)
+    p.add_argument("--tcp-port", type=int, default=5006)
+    p.add_argument("--rate", type=float, default=50.0, help="control loop rate, Hz")
+    p.add_argument("--max-offset", type=float, default=0.4, help="clip |x|,|y|,|z| from the operator, m")
+    p.add_argument("--scale", type=float, default=1 / 1.5, help="operator offset -> EE offset scale (sim teleop uses 1/1.5)")
+    p.add_argument("--max-step", type=float, default=0.05, help="max joint change per loop, rad")
+    p.add_argument("--max-ee-speed", type=float, default=0.15, help="max speed of the EE target, m/s")
+    p.add_argument("--smooth-tau", type=float, default=0.08,
+                   help="time constant of the EE target low-pass filter, s (0 = off)")
+    p.add_argument("--stale-after", type=float, default=0.25,
+                   help="no position packet for this long = stream stopped; hold, and re-anchor when it resumes, s")
+    p.add_argument("--speed", type=int, default=2000, help="servo goal speed, ticks/s (0 = servo max)")
+    p.add_argument("--acc", type=int, default=50, help="servo acceleration (0 = servo max)")
+    p.add_argument("--demo-dir", default=str(ROOT / "demonstrations/hardware"))
+    p.add_argument("--home", action="store_true", help="move to the all-zero (straight) pose before teleop")
+    p.add_argument("--monitor", action="store_true",
+                   help="torque off; print joint angles and mirror them in a MuJoCo viewer")
+    p.add_argument("--no-viewer", action="store_true", help="with --monitor: print only, no MuJoCo window")
+    args = p.parse_args()
+
+    kin = Kinematics(Path(args.xml))
+    for j, (lo, hi) in zip(JOINTS, kin.limits()):
+        print(f"  {j.name:7s} servo {j.sid}: zero @ {round(j.zero) % TICKS:4d} ticks, "
+              f"{math.degrees(lo):7.1f}° .. {math.degrees(hi):6.1f}°")
+
+    arm = Arm(args.port, args.baud, args.speed, args.acc)
+    if args.monitor:
+        try:
+            monitor(arm, kin, viewer=not args.no_viewer)
+        except KeyboardInterrupt:
+            print()
+        finally:
+            arm.close()
+        return
+
+    q_cmd = np.clip(arm.read_q(), *np.array(kin.limits()).T)
+    arm.torque(True)
+    arm.write_ticks([rad_to_ticks(j, a) for j, a in zip(JOINTS, q_cmd)])  # hold where it is
+    if args.home:
+        print("Homing to the straight pose ...")
+        move_smooth(arm, q_cmd, np.zeros(len(JOINTS)))
+        q_cmd = np.zeros(len(JOINTS))
+    ee_origin = kin.fk(arm.read_q())
+    print(f"EE origin = {ee_origin.round(4)}")
+
+    pos_rx = UDPReceiver(args.host, args.udp_port)
+    ctrl_rx = TCPReceiver(args.host, args.tcp_port)
+    pos_rx.start()
+    ctrl_rx.start()
+    recorder = Recorder(Path(args.demo_dir))
+    prev_collect, last_seq = False, None
+    dt = 1.0 / args.rate
+    alpha = 1.0 if args.smooth_tau <= 0 else 1.0 - math.exp(-dt / args.smooth_tau)
+    max_ee_step = args.max_ee_speed * dt
+
+    # The operator stream drives the EE *relative* to an anchor:
+    #   target = ee_origin + (operator offset - op_zero) * scale
+    # Re-anchoring sets ee_origin to where the arm is and op_zero to the
+    # operator offset in that same packet, so the target starts exactly at
+    # the arm and nothing jumps. It happens on reset and whenever the stream
+    # resumes after a gap (phone stopped streaming, moved, started again).
+    # Only packets that arrived after the anchoring event are used, so a
+    # stale packet from before a reset can't become the new zero.
+    anchored = False
+    anchor_after = time.monotonic()
+    op_zero = np.zeros(3)
+    ee_target = ee_origin.copy()  # smoothed, rate-limited target actually sent to IK
+    print(f"Listening: UDP {args.host}:{args.udp_port}, TCP {args.host}:{args.tcp_port}. Ctrl-C to stop.")
+
+    try:
+        while True:
+            t0 = time.time()
+            pkt, ctrl = pos_rx.get_latest(), ctrl_rx.get_latest()
+
+            # Same reset/collect semantics as the sim teleop: reset fires once
+            # per newly-arrived control packet with reset=true; collect is a level.
+            if ctrl is not None and ctrl["seq"] != last_seq:
+                last_seq = ctrl["seq"]
+                if ctrl["reset"]:
+                    # The arm's current position becomes (0, 0, 0): command it
+                    # to stay where it is, and anchor on the next fresh packet.
+                    q_cmd = np.clip(arm.read_q(), *np.array(kin.limits()).T)
+                    ee_origin = kin.fk(q_cmd)
+                    ee_target = ee_origin.copy()
+                    anchored, anchor_after = False, time.monotonic()
+                    print(f"\n[reset] EE origin = {ee_origin.round(4)}")
+                    if ctrl["collect"]:
+                        recorder.stop_and_save()
+                        recorder.start()
+            collect = bool(ctrl and ctrl["collect"])
+            if collect and not prev_collect:
+                recorder.start()
+            if prev_collect and not collect:
+                recorder.stop_and_save()
+            prev_collect = collect
+
+            now = time.monotonic()
+            fresh = pkt is not None and pkt["t_rx"] > anchor_after and now - pkt["t_rx"] < args.stale_after
+            if anchored and not fresh:
+                # Stream stopped: hold the current command and re-anchor
+                # (from wherever the arm and the phone are) when it resumes.
+                anchored, anchor_after = False, now
+                print("\n[stream] paused -- holding; will re-anchor on resume")
+
+            if fresh:
+                x, y, z = level_offset(pkt)
+                op = np.array([x, -z, y])
+                if not anchored:
+                    ee_origin = kin.fk(q_cmd)
+                    ee_target = ee_origin.copy()
+                    op_zero, anchored = op, True
+                    print(f"\n[stream] anchored: EE origin = {ee_origin.round(4)}")
+                offset = np.clip(op - op_zero, -args.max_offset, args.max_offset)
+                target = ee_origin + offset * args.scale
+                # Low-pass, then cap the target's speed, so tracking glitches
+                # or a fast hand never turn into a jump of the arm.
+                step = alpha * (target - ee_target)
+                n = np.linalg.norm(step)
+                if n > max_ee_step:
+                    step *= max_ee_step / n
+                ee_target = ee_target + step
+                q_ik = kin.ik(q_cmd, ee_target)
+                q_cmd = q_cmd + np.clip(q_ik - q_cmd, -args.max_step, args.max_step)
+                ticks_cmd = [rad_to_ticks(j, a) for j, a in zip(JOINTS, q_cmd)]
+                arm.write_ticks(ticks_cmd)
+
+                if recorder.active:
+                    ticks_meas = arm.read_ticks()
+                    recorder.log(
+                        t=time.time(), ticks_cmd=ticks_cmd, ticks_meas=ticks_meas, q_cmd=q_cmd,
+                        q_meas=[ticks_to_rad(j, tk) for j, tk in zip(JOINTS, ticks_meas)],
+                        ee_target=ee_target, ee_origin=ee_origin,
+                        operator=[pkt["x"], pkt["y"], pkt["z"], pkt["torque"], pkt["heading"]],
+                    )
+
+            time.sleep(max(0.0, dt - (time.time() - t0)))
+    except KeyboardInterrupt:
+        print("\nStopping. Servos keep holding their last target (torque stays on).")
+    finally:
+        recorder.stop_and_save()
+        pos_rx.stop()
+        ctrl_rx.stop()
+        arm.close()
+
+
+if __name__ == "__main__":
+    main()

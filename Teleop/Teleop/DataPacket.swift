@@ -16,7 +16,14 @@
 //  inference.py (a running policy) rather than teleop.py.
 //
 //  PositionPacket, one JSON object per UDP datagram:
-//  {"x": <float>, "y": <float>, "z": <float>, "torque": <float>}
+//  {"x": <float>, "y": <float>, "z": <float>, "torque": <float>, "heading": <float>}
+//
+//  x/y/z is the phone's displacement since the last reset in ARKit's
+//  gravity-aligned world frame (+y up), so phone tilt never changes it.
+//  heading is the phone's yaw (rad, about +y) captured at that same reset
+//  (see ARPositionManager.headingOf). hardware/teleop.py rotates (x, z) by
+//  -heading so the axes follow the way the phone faced at reset; the sim
+//  teleop.py ignores it.
 //
 //  ControlPacket, one JSON object per newline-terminated TCP send:
 //  {"reset": <bool>, "collect": <bool>}
@@ -48,6 +55,7 @@ struct PositionPacket: Codable {
     let y: Double
     let z: Double
     let torque: Double
+    let heading: Double
 
     func encoded() -> Data? {
         try? JSONEncoder().encode(self)

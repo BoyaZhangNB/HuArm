@@ -154,7 +154,7 @@
                                             limited="true"
                                             range="-1.57 1.57"/>
 
-                                        <geom name="bow_clamp_geom" class="arm_visual" mesh="bow_clamp" mass="0.0118" pos="-0.38 -0.13 0.000605686" quat="0.000563087 0.000563089 -0.707105 0.707108" rgba="0.82 0.80 0.76 1"/>
+                                        <geom name="bow_clamp_geom" class="arm_visual" mesh="bow_clamp" mass="0.0125" pos="-0.38 -0.13 0.000605686" quat="0.000563087 0.000563089 -0.707105 0.707108" rgba="0.82 0.80 0.76 1"/>
                                         <geom name="bow_jaw_geom" class="arm_visual" mesh="bow_jaw" mass="0.0089" pos="-0.38 -0.13 0.000605686" quat="0.000563087 0.000563089 -0.707105 0.707108" rgba="0.82 0.80 0.76 1"/>
 
                                         <geom name="frog_geom" type="capsule" size="0.008 0.02" rgba="0.2 0.5 0.05 1" mass="0.02"/>
