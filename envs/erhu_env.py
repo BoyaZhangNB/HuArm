@@ -9,7 +9,8 @@ from .utils_envs import (
     arm_joint_indices, build_erhu_pose_pool, joint_to_actuator_id, mat_to_quat,
     quat_conj, quat_mul,
 )
-from . import utils_dr, utils_noise, utils_traj, utils_traj_simple
+from . import utils_bam, utils_dr, utils_noise, utils_traj, utils_traj_simple
+import os
 
 from typing import Any, Dict, Tuple
 
@@ -108,6 +109,13 @@ DEFAULT_OBS_NOISE = {
 class ErhuEnv(MjxEnv):
     """Erhu bowing task for the HuArm robot. n_frames is frame_skip.
 
+    Servo model (`servo_model`): "bam" steps physics with the full BAM
+    STS3215 12 V model (command delay, firmware target rate limit, m6
+    load-dependent friction -- see `utils_bam`), "linear" with the MJCF's
+    plain position servos, "auto" (default) picks "bam" when every arm
+    servo joint has frictionloss > 0 (huarm/arm_v2.xml, generated with the
+    BAM servo) and "linear" otherwise (huarm/arm.xml).
+
     Action space: joint-space position control. action[:5] in [-1, 1]^5 is a
     normalized *delta* on the 5 arm position servos' targets (joint1,
     joint2, joint5, joint3, joint4 -- actuator order), scaled by
@@ -164,11 +172,30 @@ class ErhuEnv(MjxEnv):
         dr_config: Dict[str, Any] = None, # overrides for utils_dr.DomainRandConfig, e.g. {"enabled": False}.
         obs_noise: Dict[str, Any] = None, # per-block overrides for DEFAULT_OBS_NOISE.
         obs_noise_scale: float = 1.0, # global multiplier on every obs-noise scale; 0 turns it off.
+        servo_model: str = "auto", # "bam" | "linear" | "auto" -- see the class docstring.
+        bam_params: str = None, # bam m6 params JSON; default huarm/actuators/feetech_sts3215_12V_m6.json.
         **kwargs,
     ):
         super().__init__(xml_path=xml_path, n_frames=n_frames, **kwargs)
         self.mjx_model = mjx.put_model(self.mj_model)
         self.mjx_data = mjx.put_data(self.mj_model, self.mj_data)
+
+        if servo_model == "auto":
+            servo_dofs = [self.mj_model.jnt_dofadr[self.mj_model.actuator_trnid[a, 0]]
+                          for a in range(self.mj_model.nu)
+                          if self.mj_model.actuator_biasprm[a, 1] != 0]
+            servo_model = ("bam" if servo_dofs and
+                           all(self.mj_model.dof_frictionloss[i] > 0 for i in servo_dofs)
+                           else "linear")
+        if servo_model not in ("bam", "linear"):
+            raise ValueError(f"servo_model must be 'bam', 'linear' or 'auto', got {servo_model!r}")
+        self.servo_model = servo_model
+        if servo_model == "bam":
+            bam_params = bam_params or os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "huarm", "actuators", "feetech_sts3215_12V_m6.json")
+            self._bam_params = utils_bam.load_bam_params(bam_params)
+            self._bam_idx = utils_bam.bam_indices(self.mj_model)
 
         self._erhu_pose_pool = build_erhu_pose_pool(
             self.mj_model, self.mjx_model,
@@ -314,6 +341,16 @@ class ErhuEnv(MjxEnv):
             specs={**DEFAULT_OBS_NOISE, **(obs_noise or {})},
             scale=obs_noise_scale,
         )
+
+    # ------------------------------------------------------------------
+    def pipeline_step(self, data: mjx.Data, action: jax.Array, model: mjx.Model = None) -> mjx.Data:
+        """`MjxEnv.pipeline_step`, through the BAM servo model when it is
+        active -- `data.ctrl` (the previous goals) feeds its command delay."""
+        if self.servo_model != "bam":
+            return super().pipeline_step(data, action, model=model)
+        model = self.mjx_model if model is None else model
+        return utils_bam.bam_pipeline_step(
+            model, data, action, self.n_frames, self._bam_idx, self._bam_params)
 
     # ------------------------------------------------------------------
     def effective_model(

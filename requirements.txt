@@ -1,6 +1,8 @@
 # Simulation (keep mujoco and mujoco-mjx on the same version)
 mujoco>=3.3
 mujoco-mjx>=3.3
+# Servo model for CPU sims (huarm/bam_servo.py)
+better-actuator-models>=1.0.1
 
 # JAX stack. For NVIDIA GPUs install `jax[cuda12]` instead of plain `jax`.
 jax>=0.4.30

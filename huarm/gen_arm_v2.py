@@ -1,4 +1,5 @@
 """Generate huarm/arm_v2.xml: MuJoCo replica of the ErhuArm v2 Fusion design."""
+import json
 import re
 import numpy as np
 import mujoco
@@ -26,6 +27,34 @@ def printed_kg(mesh):
 
 SERVO_KG = 0.055   # STS3215, 12 V version (same case and weight as the 7.4 V one)
 SERVO_STALL_NM = 2.94   # 12 V STS3215: 30 kg*cm stall
+
+# ---- arm servo model: Feetech STS3215 12 V, BAM (github.com/Rhoban/bam) ----
+# Identified m6 parameters from Rhoban/bam PR #20 (feetech_sts3215_12V/m6.json,
+# not in a bam release yet), vendored next to this script. This file carries the
+# model's torque law as a MuJoCo position servo:
+#   firmware: duty = clip(err * SERVO_KP * error_gain * error_gain_ratio, +-max_pwm)
+#   motor:    tau  = clip(kt/R * vin * duty - kt^2/R * qvel, +-stall)
+# -> kp = error_gain*error_gain_ratio*SERVO_KP*vin*kt/R (N*m/rad), kv = back-EMF
+#    kt^2/R inside the forcerange clip (bam's max_current clip, set to the
+#    datasheet stall SERVO_STALL_NM: the fit's vin*max_pwm*kt/R ~6.3 N*m is
+#    extrapolated from pendulum loads below 1 N*m), joint damping = viscous
+#    friction, frictionloss = m6 base friction, armature = gearbox inertia.
+# The rest of the m6 model (load-dependent Stribeck friction, firmware target
+# rate limit, duty-cycle clip, pure command delay) is applied per substep by
+# envs/utils_bam.py in MJX and by huarm/bam_servo.py on CPU; plain mj_step
+# users get the servo with a 5.6 ms filter standing in for the delay.
+BAM = json.load(open(f'{ROOT}/actuators/feetech_sts3215_12V_m6.json'))
+SERVO_KP = 32          # P register written to the real servos (hardware/)
+SERVO_VIN = 12.0
+BAM_ERROR_GAIN = 0.166  # bam.feetech.actuator.STS3215Actuator firmware constants
+SERVO_KP_NM = BAM_ERROR_GAIN * BAM['error_gain_ratio'] * SERVO_KP * SERVO_VIN * BAM['kt'] / BAM['R']
+SERVO_KV = BAM['kt'] ** 2 / BAM['R']   # back-EMF, N*m*s/rad
+SERVO_DAMPING = BAM['friction_viscous']
+SERVO_FRICTIONLOSS = BAM['friction_base']
+SERVO_ARMATURE = BAM['armature']
+SERVO_DELAY = BAM['command_delay']   # s, the ctrl filter time constant
+SERVO_JOINT = (f'damping="{SERVO_DAMPING:.4g}" frictionloss="{SERVO_FRICTIONLOSS:.4g}" '
+               f'armature="{SERVO_ARMATURE:.4g}"')
 # Links between servo axes are capped at 130 mm: J1-J2 and J3-J4 are 130 mm
 # (arm.xml: 200 and 250 mm); J2-J5 100, J5-J3 50 and J4-frog 100 mm are unchanged.
 L12, L34 = 130.0, 130.0
@@ -114,28 +143,30 @@ tail = src[src.index('    <actuator>'):]
 # arm position servos: cap every joint at what a 12 V STS3215 can actually deliver
 tail = re.sub(r'(<general joint="joint\d"[^>]*?)forcerange="-?[\d.]+ [\d.]+"',
               lambda m_: m_.group(1) + f'forcerange="-{SERVO_STALL_NM} {SERVO_STALL_NM}"', tail)
-# Softer position servos: kp is 1/4 of arm.xml's (natural frequency halved), and kv
-# restores critical damping at arm_v2's own effective joint inertias (diagonal of
-# the mass matrix, the largest over 128 threaded start poses, so no start pose is
-# underdamped), counting the 0.5 N*m*s joint damping from the "arm" default:
-# kv + 0.5 = 2*sqrt(kp*I).
-KP = {'joint1': 150, 'joint2': 150, 'joint5': 100, 'joint3': 100, 'joint4': 50}
-I_EFF = {'joint1': 0.05359, 'joint2': 0.0319, 'joint5': 0.01501, 'joint3': 0.01202, 'joint4': 0.00469}
-JOINT_DAMPING = 0.5
-KV = {j: round(2 * np.sqrt(KP[j] * I_EFF[j]) - JOINT_DAMPING, 2) for j in KP}
-for j in KP:
-    tail = re.sub(rf'(<general joint="{j}"[^>]*?)gainprm="[^"]*"([^>]*?)biasprm="[^"]*"',
-                  lambda m_: m_.group(1) + f'gainprm="{KP[j]} 0 0"' + m_.group(2) +
-                  f'biasprm="0 -{KP[j]} -{KV[j]:g}"', tail)
+# Every arm servo is the same BAM STS3215 12 V model (see SERVO_KP_NM above). The
+# actuators are named after their joints so bam.mujoco.MujocoController can address them.
+for j in ('joint1', 'joint2', 'joint5', 'joint3', 'joint4'):
+    tail = re.sub(rf'<general joint="{j}"([^>]*?)dynprm="[^"]*"([^>]*?)gainprm="[^"]*"([^>]*?)biasprm="[^"]*"',
+                  lambda m_: f'<general name="{j}" joint="{j}"' + m_.group(1) +
+                  f'dynprm="{SERVO_DELAY:.4g} 0 0"' + m_.group(2) + f'gainprm="{SERVO_KP_NM:.4g} 0 0"' +
+                  m_.group(3) + f'biasprm="0 -{SERVO_KP_NM:.4g} -{SERVO_KV:.4g}"', tail)
 tail = tail.replace('    <actuator>', f'''    <actuator>
-        <!-- arm_v2: forcerange of joint1..5 is the 12 V STS3215 stall torque
-             (2.94 N*m) instead of arm.xml's tuned 8/4/3/3/2 N*m. kp is softened
-             to 1/4 of arm.xml's (natural frequency halved) and kv is critical
-             damping at arm_v2's largest effective inertias over the threaded start poses
-             ({', '.join(f'{I_EFF[j]:g}' for j in KP)} kg*m^2), counting the
-             {JOINT_DAMPING:g} N*m*s joint damping: kv = 2*sqrt(kp*I) - {JOINT_DAMPING:g}.
-             The comment below describes arm.xml's original tuning; the filter
-             time constants and the frog motor are unchanged. -->''', 1)
+        <!-- arm_v2: joint1..5 are Feetech STS3215 12 V servos at firmware
+             P register {SERVO_KP}, from the BAM m6 identification (Rhoban/bam PR #20,
+             huarm/actuators/feetech_sts3215_12V_m6.json): kp =
+             error_gain*error_gain_ratio*P*vin*kt/R = {SERVO_KP_NM:.4g} N*m/rad, kv =
+             back-EMF kt^2/R = {SERVO_KV:.4g} N*m*s, forcerange = datasheet stall
+             ({SERVO_STALL_NM} N*m, clipping the total motor torque like bam's
+             max_current); the joints carry viscous damping {SERVO_DAMPING:.4g} N*m*s,
+             frictionloss {SERVO_FRICTIONLOSS:.4g} N*m (m6 base) and armature
+             {SERVO_ARMATURE:.4g} kg*m^2. ErhuEnv (envs/utils_bam.py) adds the rest of
+             the m6 model per substep in MJX -- load-dependent friction,
+             firmware rate limit, duty-cycle clip and a pure command delay of
+             dynprm[0] = {SERVO_DELAY * 1000:.2g} ms, keeping the servo's internal target
+             in act -- and huarm/bam_servo.py on CPU. With plain mj_step the
+             filter time constant stands in for that delay.
+             The comment below describes arm.xml's original tuning; only the
+             frog motor is unchanged from it. -->''', 1)
 
 assets = '\n'.join(
     f'        <mesh name="{n}" file="meshes/erhu_arm_v2/{n}.stl" scale="0.001 0.001 0.001" inertia="exact"/>'
@@ -154,7 +185,9 @@ xml = f'''<mujoco model="erhu_arm_v2">
            arm.xml spun a 0.52 kg sphere with it) to "link1";
          - joint1..5 ranges are the collision-free limits measured on the CAD
            (joint5 stops at 112 deg, where link4 reaches the base mount at joint2 = 0);
-         - servo forcerange is the 12 V STS3215 stall torque (2.94 N*m);
+         - servo forcerange is the 12 V STS3215 stall torque (2.94 N*m), and the
+           servo gains, joint damping/frictionloss/armature come from the BAM
+           STS3215 12 V model (see the actuator comment);
          - the J3/J4/frog servos sit 44 mm below the bow plane along their own
            axes, which changes mass distribution but not the joint axes. -->
 
@@ -173,35 +206,35 @@ xml = f'''<mujoco model="erhu_arm_v2">
             {servo_geom('j1', 'base')}
 
             <body name="link1" pos="0 0 0">
-                <joint name="joint1" type="hinge" axis="0 1 0" range="{rng('joint1')}"/>
+                <joint name="joint1" type="hinge" axis="0 1 0" {SERVO_JOINT} range="{rng('joint1')}"/>
                 {link_geom('link1', 'link1')}
                 {link_geom('link1_idler', 'link1')}
                 {link_geom('clips_j2', 'link1')}
                 {servo_geom('j2', 'link1')}
 
                 <body name="joint2_body" pos="0 0 {-L12 / 1000:g}">
-                    <joint name="joint2" type="hinge" axis="0 1 0" range="{rng('joint2')}"/>
+                    <joint name="joint2" type="hinge" axis="0 1 0" {SERVO_JOINT} range="{rng('joint2')}"/>
                     {link_geom('link2', 'joint2_body')}
                     {link_geom('link2_idler', 'joint2_body')}
                     {link_geom('clips_j5', 'joint2_body')}
                     {servo_geom('j5', 'joint2_body')}
 
                     <body name="joint5_body" pos="-0.1 0 0">
-                        <joint name="joint5" type="hinge" axis="0 1 0" range="{rng('joint5')}"/>
+                        <joint name="joint5" type="hinge" axis="0 1 0" {SERVO_JOINT} range="{rng('joint5')}"/>
                         {link_geom('link3', 'joint5_body')}
                         {link_geom('link3_idler', 'joint5_body')}
                         {link_geom('clips_j3', 'joint5_body')}
                         {servo_geom('j3', 'joint5_body')}
 
                         <body name="joint3_body" pos="-0.05 0 0">
-                            <joint name="joint3" type="hinge" axis="0 0 1" range="{rng('joint3')}"/>
+                            <joint name="joint3" type="hinge" axis="0 0 1" {SERVO_JOINT} range="{rng('joint3')}"/>
                             {link_geom('link4', 'joint3_body')}
                             {link_geom('link4_idler', 'joint3_body')}
                             {link_geom('clips_j4', 'joint3_body')}
                             {servo_geom('j4', 'joint3_body')}
 
                             <body name="joint4_body" pos="{-L34 / 1000:g} 0 0">
-                                <joint name="joint4" type="hinge" axis="0 0 1" range="{rng('joint4')}"/>
+                                <joint name="joint4" type="hinge" axis="0 0 1" {SERVO_JOINT} range="{rng('joint4')}"/>
                                 {link_geom('link5', 'joint4_body')}
                                 {link_geom('link5_idler', 'joint4_body')}
                                 {link_geom('clips_jf', 'joint4_body')}

@@ -62,9 +62,10 @@ class DomainRandConfig:
     mass_range: Tuple[float, float] = (0.8, 1.2)            # all bodies
     bow_mass_range: Tuple[float, float] = (0.7, 1.3)        # extra factor, whole bow
     damping_range: Tuple[float, float] = (0.8, 1.2)         # joint damping
+    frictionloss_range: Tuple[float, float] = (0.8, 1.2)    # joint frictionloss (the whole BAM friction budget, see utils_bam)
     actuator_gain_range: Tuple[float, float] = (0.85, 1.15)  # kp, per actuator
     actuator_damping_range: Tuple[float, float] = (0.8, 1.25)  # kv, per actuator
-    actuator_delay_range: Tuple[float, float] = (0.6, 1.6)  # filter time constant
+    actuator_delay_range: Tuple[float, float] = (0.6, 1.6)  # filter time constant (BAM: command delay)
     # Contact compliance -- bow-hair/string pairs only, see `randomize_model`.
     solref_time_range: Tuple[float, float] = (0.7, 1.4)
     solref_damp_range: Tuple[float, float] = (0.8, 1.25)
@@ -140,7 +141,7 @@ def randomize_model(mjx_model, rng: jax.Array, cfg: DomainRandConfig,
                     idx: Mapping[str, Any]) -> Dict[str, jax.Array]:
     """Samples this episode's `mjx.Model` field overrides (everything except
     the erhu placement, which comes from the pose pool)."""
-    keys = jax.random.split(rng, 10)
+    keys = jax.random.split(rng, 11)
     m = mjx_model
 
     # Sliding friction, per element, with an extra shared factor on the
@@ -165,6 +166,10 @@ def randomize_model(mjx_model, rng: jax.Array, cfg: DomainRandConfig,
     body_inertia = m.body_inertia * mass_factor[:, None]
 
     dof_damping = m.dof_damping * _factor(keys[5], m.dof_damping.shape, cfg.damping_range)
+    # One factor per dof; with the BAM servo model this scales its whole m6
+    # friction budget (utils_bam reads it back as dof_frictionloss / friction_base).
+    dof_frictionloss = m.dof_frictionloss * _factor(
+        keys[10], m.dof_frictionloss.shape, cfg.frictionloss_range)
 
     # Position servos: force = gainprm[0]*act + biasprm[1]*qpos +
     # biasprm[2]*qvel, i.e. kp*(act - qpos) - kv*qvel, so gainprm[0] and
@@ -195,6 +200,7 @@ def randomize_model(mjx_model, rng: jax.Array, cfg: DomainRandConfig,
         body_mass=body_mass,
         body_inertia=body_inertia,
         dof_damping=dof_damping,
+        dof_frictionloss=dof_frictionloss,
         actuator_gainprm=actuator_gainprm,
         actuator_biasprm=actuator_biasprm,
         actuator_dynprm=actuator_dynprm,
@@ -313,7 +319,9 @@ def domain_randomize(mjx_model, mjx_data, rng: jax.Array, erhu_pose_pool,
         drift = no_erhu_drift()
 
     mjx_data = mjx_data.replace(qpos=mjx_data.qpos.at[qpos_idxs].set(pose["arm_qpos"]))
-    mjx_data = mjx.forward(mjx_model.replace(**dr_params), mjx_data)
+    # Seed the servo targets before forward, so qfrc_actuator in the returned
+    # data matches them (utils_bam's first substep reads it for its friction).
     mjx_data = set_joint_ctrl_jax(mjx_data, servo_idxs, act_idxs, other_aids)
+    mjx_data = mjx.forward(mjx_model.replace(**dr_params), mjx_data)
 
     return dr_params, drift, mjx_data
