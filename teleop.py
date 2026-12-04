@@ -250,23 +250,15 @@ class TCPReceiver(threading.Thread):
 # ErhuEnv.step into `state.metrics`), so the logged demo is self-consistent:
 # desired trivially equals actual, and the expert action always maximizes
 # the velocity/pressure reward terms. This stays entirely in teleop.py by
-# design -- erhu_env.py has no BC-specific knowledge -- so the offset is
-# recomputed here from the env's own fixed `_get_obs` block order rather
-# than exposed by the env itself.
+# design -- erhu_env.py has no BC-specific knowledge; the offset itself
+# comes from the env's `obs_layout`, which varies with `observe_poses`.
 # ---------------------------------------------------------------------------
 
-def desired_velocity_obs_idx(model) -> int:
+def desired_velocity_obs_idx(env: ErhuEnv) -> int:
     """Index of `desired_velocity` within ErhuEnv._get_obs's obs vector
-    (`desired_pressure` immediately follows it). Mirrors that method's fixed
-    concatenation order: qpos, qvel (each one short of `model.nq`/`model.nv`
-    -- the passive, unmeasurable bow_frog_hinge dof is excluded from the
-    observation, see ErhuEnv._obs_qpos_idxs/_obs_qvel_idxs), sound_box_rel(3),
-    rel_quat(4), frog_rel(3), tip_rel(3), mid_rel(3), force(1) -- a
-    uni-directional scalar, the raw sensor force projected onto the arm's
-    last-link axis, see ErhuEnv._axial_force -- [desired_velocity,
-    desired_pressure], forbidden_dist, frog_torque, ... -- update this if that layout
-    ever changes."""
-    return (model.nq - 1) + (model.nv - 1) + 3 + 4 + 3 + 3 + 3 + 1
+    (`desired_pressure` immediately follows it). Read off the env's own
+    `obs_layout`, since the layout depends on its `observe_poses` flag."""
+    return env.obs_offset("desired_velocity")
 
 
 def patch_desired_velocity_pressure(obs, idx: int, velocity: float, pressure: float) -> np.ndarray:
@@ -492,7 +484,7 @@ def main():
     model = env.mj_model
     ee_body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "end_effector")
     ik_data = mujoco.MjData(model)  # scratch data for jacobian_ik; never touched by the viewer
-    desired_vp_idx = desired_velocity_obs_idx(model)  # see patch_desired_velocity_pressure
+    desired_vp_idx = desired_velocity_obs_idx(env)  # see patch_desired_velocity_pressure
 
     rng = jax.random.PRNGKey(args.seed)
     rng, sub = jax.random.split(rng)

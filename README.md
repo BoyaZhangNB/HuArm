@@ -17,27 +17,43 @@ A robot arm that plays Erhu
 Built by `ErhuEnv._get_obs` (see [erhu_env.py](envs/erhu_env.py)) as a single
 flat vector via `jp.concatenate`, in this order. Dims are for the current
 model (`nq=6`, `nv=6`, `nu=6`, force dim `1`, `n_stack=3`, `action_size=6`),
-giving a total observation size of **52** (verified via
-`ErhuEnv.observation_size` / `state.obs.shape`).
+giving a total observation size of **43** by default, or **59** with
+`observe_poses: true` (verified via `ErhuEnv.observation_size` /
+`state.obs.shape`).
+
+**No erhu or bow pose by default.** `ErhuEnv(observe_poses=False)` (the
+default) leaves out the five pose blocks marked *(pose)* below, so the policy
+gets no sound-box position and no bow position or orientation relative to the
+instrument. It has to work out where the erhu is, and where the bow sits on
+it, from proprioception, the bow-mount force and the history blocks. The poses
+are still simulated and still drive the reward, termination and scripted
+reference; they are just not observed. Set `observe_poses: true` in a config's
+`env:` block to put them back, e.g. as a baseline to compare against. The block
+offsets come from `ErhuEnv.obs_layout` / `ErhuEnv.obs_offset(name)`, which
+teleop.py and inference.py read instead of hardcoding indices.
+
+Demos and checkpoints recorded with the pose blocks are 52-dim and won't load
+into a default (43-dim) env; `train.py` / `bc/train_bc.py` assert on the
+mismatch.
 
 The model has 6 joints (`joint1, joint2, joint5, joint3, joint4,
-bow_frog_hinge`). `bow_frog_hinge` is unsprung and driven only by its torque
-motor (action dim 5), and it has no real-world angle sensor -- nothing
-measures or tracks it at inference time -- so its qpos/qvel are excluded
-from the observation (`ErhuEnv._obs_qpos_idxs` / `_obs_qvel_idxs`). It's
-still simulated and part of the physics state, just not observed, so
-`qpos`/`qvel` below are `nq - 1` / `nv - 1`, not `nq`/`nv`. The torque it's
-being driven with *is* observed (`frog_torque`).
+`bow_frog_hinge`). `bow_frog_hinge` is unsprung and driven only by its torque
+motor (action dim 5). That motor is an STS3215 used for torque, so its encoder
+still reads the hinge angle: `qpos` covers all `nq` joints, so the policy has
+the full chain from base to bow and can work out where the bow is. `qvel`
+leaves the hinge out (`nv - 1`; `ErhuEnv._obs_qpos_idxs` / `_obs_qvel_idxs`).
+The torque the hinge is being driven with is observed too (`frog_torque`).
 
 | Component | Dim | Description |
 |---|---|---|
-| `qpos` | 5 | Joint positions, excluding the unmeasurable `bow_frog_hinge` (`nq - 1`) |
-| `qvel` | 5 | Joint velocities, excluding the unmeasurable `bow_frog_hinge` (`nv - 1`) |
-| `sound_box_rel` | 3 | Sound box position, relative to base |
-| `rel_quat` | 4 | Bow orientation quaternion, relative to erhu root |
-| `frog_rel` | 3 | Bow frog position, relative to erhu root |
-| `tip_rel` | 3 | Bow tip position, relative to erhu root |
-| `mid_rel` | 3 | Bow midpoint position, relative to erhu root |
+| `qpos` | 6 | Joint positions, including the `bow_frog_hinge` servo's angle (`nq`) |
+| `qvel` | 5 | Joint velocities, excluding `bow_frog_hinge` (`nv - 1`) |
+| `sound_box_rel` | 3 | Sound box position, relative to base *(pose)* |
+| `rel_quat` | 4 | Bow orientation quaternion, relative to erhu root *(pose)* |
+| `frog_rel` | 3 | Bow frog position, relative to erhu root *(pose)* |
+| `tip_rel` | 3 | Bow tip position, relative to erhu root *(pose)* |
+| `mid_rel` | 3 | Bow midpoint position, relative to erhu root *(pose)* |
+| `current` | 6 | Each servo's present current (A), actuator order: `|actuator_force| / kt` (motor torque after back-EMF and the force limit, `kt` = bam's 2.26 N·m/A output-referred, `servo_kt` to override), noised, then rectified and quantized to the STS3215 register's 6.5 mA LSB like the hardware reading (`ErhuEnv._present_current`) |
 | `force` | 1 | Uni-directional bow/arm contact force: the raw 3-axis `bow_arm_contact` sensor reading, rotated to world and projected onto the arm's last-link axis (`ErhuEnv._axial_force`) |
 | `desired_velocity` | 1 | Target bow velocity |
 | `desired_pressure` | 1 | Target bow pressure |
@@ -45,10 +61,12 @@ being driven with *is* observed (`frog_torque`).
 | `frog_torque` | 1 | Current `bow_frog_hinge` motor torque command (`data.ctrl[5]`), N·m in [-1, 1] -- the state `action[5]` is a delta on; exact, no noise |
 | `action_history` | 18 | Last `n_stack=3` actions, flattened (`3 x action_size=6`) |
 | `force_history` | 3 | Last `n_stack=3` force readings as observed (noise included), flattened (`3 x force_dim=1`) -- the newest entry is this step's, so it repeats the `force` slot above |
-| **Total** | **52** | |
+| **Total** | **43** (59 with `observe_poses`) | |
 
-Observation noise is added to the measurement blocks -- `qpos`, `qvel`, the
-five pose blocks and `force`, i.e. the first 27 entries. The reference
+Observation noise is added to the measurement blocks -- `qpos`, `qvel`,
+`current`, `force` and, when observed, the five pose blocks -- i.e. the first
+18 entries (34 with `observe_poses`). `current` is quantized *after* its noise
+is added, as the servo's register would be. The reference
 values (`desired_*`, `forbidden_dist`, `frog_torque`) stay exact, being commands rather
 than measurements. The history blocks get no *second* noise draw, but
 `force_history` is not clean either: it stores each step's force as it was
@@ -87,7 +105,7 @@ bowing, and a world-frame difference would miss it.
 
 **Observations** -- [envs/utils_noise.py](envs/utils_noise.py), drawn into
 `state.info["obs_noise"]` each step and added to the observation by
-`_get_obs`. `qpos`, `qvel`, pose and `force` carry independent standard
+`_get_obs`. `qpos`, `qvel`, pose, `current` and `force` carry independent standard
 deviations, each as a per-step read error (white) plus a slowly drifting
 bias (pink, an Ornstein-Uhlenbeck process). `corrupt` and `block_noise` are
 implemented there too, for discrete and image observations this env does

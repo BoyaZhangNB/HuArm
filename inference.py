@@ -322,7 +322,7 @@ def main() -> None:
     # Operator-commanded bow target, held between packet arrivals -- see the
     # module docstring. Seeded from the --init-* args so the policy has a
     # well-defined target before the phone has sent anything.
-    desired_vp_idx = desired_velocity_obs_idx(model)
+    desired_vp_idx = desired_velocity_obs_idx(env)
     command_velocity, command_pressure = args.init_velocity, args.init_pressure
     if args.clip_command:
         command_velocity, command_pressure = clip_command(env, command_velocity, command_pressure)

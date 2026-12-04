@@ -10,6 +10,7 @@ from .utils_envs import (
     quat_conj, quat_mul,
 )
 from . import utils_bam, utils_dr, utils_noise, utils_traj, utils_traj_simple
+import json
 import os
 
 from typing import Any, Dict, Tuple
@@ -103,7 +104,14 @@ DEFAULT_OBS_NOISE = {
     "pose": ({"kind": "white", "scale": 0.002}, {"kind": "pink", "scale": 0.004}),
     # bow-mount load cell, N -- sensor noise plus thermal zero drift
     "force": ({"kind": "white", "scale": 0.05}, {"kind": "pink", "scale": 0.025}),
+    # STS3215 present-current register, A -- a couple of LSBs of read noise
+    # plus a slow offset drift (verify on hardware)
+    "current": ({"kind": "white", "scale": 0.01}, {"kind": "pink", "scale": 0.005}),
 }
+
+# STS3215 present-current register resolution: 6.5 mA per LSB (verify on
+# hardware; hardware/sts_servo.py's AMP_PER_CURRENT_UNIT).
+CURRENT_LSB = 0.0065
 
 
 class ErhuEnv(MjxEnv):
@@ -174,6 +182,8 @@ class ErhuEnv(MjxEnv):
         obs_noise_scale: float = 1.0, # global multiplier on every obs-noise scale; 0 turns it off.
         servo_model: str = "auto", # "bam" | "linear" | "auto" -- see the class docstring.
         bam_params: str = None, # bam m6 params JSON; default huarm/actuators/feetech_sts3215_12V_m6.json.
+        observe_poses: bool = False, # include the erhu/bow pose blocks in the observation -- see `_get_obs`.
+        servo_kt: float = None, # N*m/A, output-referred torque constant for the present-current obs; default bam's kt.
         **kwargs,
     ):
         super().__init__(xml_path=xml_path, n_frames=n_frames, **kwargs)
@@ -196,6 +206,17 @@ class ErhuEnv(MjxEnv):
                 "huarm", "actuators", "feetech_sts3215_12V_m6.json")
             self._bam_params = utils_bam.load_bam_params(bam_params)
             self._bam_idx = utils_bam.bam_indices(self.mj_model)
+
+        # Torque constant behind the present-current observation (see
+        # `_present_current`). The STS3215's, identified by bam (2.26 N*m/A,
+        # output-referred), whichever servo model steps the physics.
+        if servo_kt is None:
+            kt_path = bam_params or os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "huarm", "actuators", "feetech_sts3215_12V_m6.json")
+            with open(kt_path) as f:
+                servo_kt = float(json.load(f)["kt"])
+        self.servo_kt = servo_kt
 
         self._erhu_pose_pool = build_erhu_pose_pool(
             self.mj_model, self.mjx_model,
@@ -230,6 +251,7 @@ class ErhuEnv(MjxEnv):
         self.traj_margin = traj_margin
         self.traj_period_range = (traj_period_min, traj_period_max)
         self.max_frog_torque_delta = max_frog_torque_delta
+        self.observe_poses = observe_poses
 
         self.reward_weights = dict(
             velocity=1.0,
@@ -299,19 +321,15 @@ class ErhuEnv(MjxEnv):
         self._ctrl_lo = self.mjx_model.actuator_ctrlrange[:, 0]
         self._ctrl_hi = self.mjx_model.actuator_ctrlrange[:, 1]
 
-        # The bow-frog hinge is an unsprung, torque-driven joint (see
-        # `utils_envs.frog_hinge_gravity`) with no real-world angle sensor -- at
-        # inference time there is nothing that measures or tracks it, so its
-        # qpos/qvel are excluded from the observation (they're still
-        # simulated and part of the physics state, just not observed). These
-        # index arrays gather every *other* dof, computed once here instead
-        # of on every `_get_obs` call.
+        # The bow-frog hinge is driven by an STS3215 used as a torque motor
+        # (see `utils_envs.frog_hinge_gravity` and hardware/teleop.py's
+        # servo 3). Its encoder still reads the hinge angle, so its qpos is
+        # observed -- with the arm's joint angles it pins down where the bow
+        # is. Its qvel stays out of the observation. These index arrays are
+        # computed once here instead of on every `_get_obs` call.
         frog_jid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "bow_frog_hinge")
-        frog_qpos_adr = int(m.jnt_qposadr[frog_jid])
         frog_dof_adr = int(m.jnt_dofadr[frog_jid])
-        self._obs_qpos_idxs = jp.asarray(
-            [i for i in range(m.nq) if i != frog_qpos_adr]
-        )
+        self._obs_qpos_idxs = jp.arange(m.nq)
         self._obs_qvel_idxs = jp.asarray(
             [i for i in range(m.nv) if i != frog_dof_adr]
         )
@@ -327,20 +345,58 @@ class ErhuEnv(MjxEnv):
         # The erhu's local left/right axis, expressed in the erhu root frame.
         self._lateral_axis_local = jp.array([1.0, 0.0, 0.0])
 
-        # Observation noise. `sizes` must list the blocks in `_get_obs`'s
-        # concatenation order -- the noise vector covers that prefix of the
-        # observation.
+        # Observation layout: block name -> width, in `_get_obs`'s
+        # concatenation order. The single source of truth for obs offsets --
+        # consumers (teleop.py, inference.py) read `obs_offset(name)` instead
+        # of re-deriving the layout.
+        #
+        # With `observe_poses=False` (the default) the policy gets no erhu or
+        # bow pose at all -- no sound-box position, no bow position/orientation
+        # relative to the instrument. It has to infer where the instrument is
+        # from proprioception (qpos/qvel), the bow-mount force and the history
+        # blocks. The poses are still simulated and still drive the reward,
+        # termination and scripted reference; they're just not observed.
+        measured = {
+            "qpos": int(self._obs_qpos_idxs.shape[0]),
+            "qvel": int(self._obs_qvel_idxs.shape[0]),
+        }
+        if observe_poses:
+            # sound_box_rel(3), rel_quat(4), frog/tip/mid_rel(3 each)
+            measured["pose"] = 16
+        # Present current of every servo, actuator order -- see `_present_current`.
+        measured["current"] = m.nu
+        measured["force"] = self._force_dim
+        self.obs_layout = {
+            **measured,
+            "desired_velocity": 1,
+            "desired_pressure": 1,
+            "forbidden_dist": 1,
+            "frog_torque": 1,
+            "action_history": n_stack * self.action_size,
+            "force_history": n_stack * self._force_dim,
+        }
+
+        # Observation noise, over the measurement prefix of the layout above.
+        noise_specs = {**DEFAULT_OBS_NOISE, **(obs_noise or {})}
+        if not observe_poses:
+            noise_specs.pop("pose", None)
         self.obs_noise = utils_noise.ObsNoise(
-            sizes={
-                "qpos": int(self._obs_qpos_idxs.shape[0]),
-                "qvel": int(self._obs_qvel_idxs.shape[0]),
-                # sound_box_rel(3), rel_quat(4), frog/tip/mid_rel(3 each)
-                "pose": 16,
-                "force": self._force_dim,
-            },
-            specs={**DEFAULT_OBS_NOISE, **(obs_noise or {})},
-            scale=obs_noise_scale,
+            sizes=measured, specs=noise_specs, scale=obs_noise_scale,
         )
+
+    def obs_slice(self, name: str) -> slice:
+        """Slice of block `name` in the observation vector."""
+        start = self.obs_offset(name)
+        return slice(start, start + self.obs_layout[name])
+
+    def obs_offset(self, name: str) -> int:
+        """Index of block `name`'s first entry in the observation vector."""
+        offset = 0
+        for block, width in self.obs_layout.items():
+            if block == name:
+                return offset
+            offset += width
+        raise KeyError(f"no observation block {name!r}; have {list(self.obs_layout)}")
 
     # ------------------------------------------------------------------
     def pipeline_step(self, data: mjx.Data, action: jax.Array, model: mjx.Model = None) -> mjx.Data:
@@ -458,6 +514,19 @@ class ErhuEnv(MjxEnv):
         axis_world = -data.xmat[self._end_effector_id].reshape(3, 3)[:, 0]
         return jp.dot(force_world, axis_world)
 
+    def _present_current(self, data: mjx.Data) -> jax.Array:
+        """Each servo's winding current (A), actuator order, before sensor
+        noise and quantization -- what the STS3215 present-current register
+        reads. I = tau_m / kt, with tau_m the motor torque after back-EMF and
+        the force limit (`actuator_force`; every actuator drives its joint at
+        gear 1) and kt `servo_kt`, output-referred.
+
+        Signed here; `_get_obs` reports the magnitude, because the hardware
+        only trusts the register's magnitude (hardware/sts_servo.py `read_pos_current`),
+        and quantizes it to `CURRENT_LSB`.
+        """
+        return data.actuator_force / self.servo_kt
+
     def _contact_force_mags(self, data: mjx.Data, model: mjx.Model) -> jax.Array:
         """Per-contact-slot linear contact force magnitude, shape (ncon,).
         
@@ -543,21 +612,28 @@ class ErhuEnv(MjxEnv):
 
     def _get_obs(self, data: mjx.Data, info: Dict[str, Any], model: mjx.Model = None) -> jax.Array:
         model = self.mjx_model if model is None else model
-        # Excludes the passive, unmeasurable bow_frog_hinge dof -- see the
+        # qpos includes the bow_frog_hinge angle, qvel excludes it -- see the
         # `_obs_qpos_idxs`/`_obs_qvel_idxs` comment in __init__.
         qpos = data.qpos[self._obs_qpos_idxs]
         qvel = data.qvel[self._obs_qvel_idxs]
 
-        sound_box_rel = self._relative(data.xpos[self._sound_box_id], self._base_id, data)
+        # Erhu/bow pose blocks, only when `observe_poses` -- see the
+        # `obs_layout` comment in __init__.
+        pose = []
+        if self.observe_poses:
+            sound_box_rel = self._relative(data.xpos[self._sound_box_id], self._base_id, data)
 
-        frog, tip, mid, _ = self._bow_geometry(data)
-        frog_rel = self._relative(frog, self._erhu_root_id, data)
-        tip_rel = self._relative(tip, self._erhu_root_id, data)
-        mid_rel = self._relative(mid, self._erhu_root_id, data)
+            frog, tip, mid, _ = self._bow_geometry(data)
+            frog_rel = self._relative(frog, self._erhu_root_id, data)
+            tip_rel = self._relative(tip, self._erhu_root_id, data)
+            mid_rel = self._relative(mid, self._erhu_root_id, data)
 
-        bow_quat = mat_to_quat(data.xmat[self._bow_link1_id].reshape(3, 3))
-        erhu_quat = mat_to_quat(data.xmat[self._erhu_root_id].reshape(3, 3))
-        rel_quat = quat_mul(quat_conj(erhu_quat), bow_quat)
+            bow_quat = mat_to_quat(data.xmat[self._bow_link1_id].reshape(3, 3))
+            erhu_quat = mat_to_quat(data.xmat[self._erhu_root_id].reshape(3, 3))
+            rel_quat = quat_mul(quat_conj(erhu_quat), bow_quat)
+            pose = [sound_box_rel, rel_quat, frog_rel, tip_rel, mid_rel]
+
+        current = self._present_current(data)
 
         force = self._axial_force(data)
 
@@ -569,8 +645,8 @@ class ErhuEnv(MjxEnv):
 
         obs = jp.concatenate([
             qpos, qvel,
-            sound_box_rel,
-            rel_quat, frog_rel, tip_rel, mid_rel,
+            *pose,
+            current,
             jp.reshape(force, (1,)),
             jp.reshape(desired_velocity, (1,)), jp.reshape(desired_pressure, (1,)),
             jp.reshape(forbidden_dist, (1,)),
@@ -588,6 +664,11 @@ class ErhuEnv(MjxEnv):
         # observation stays a pure function of (data, info).
         if self.obs_noise.size:
             obs = obs.at[:self.obs_noise.size].add(info["obs_noise"])
+        # The current register reports a magnitude in whole LSBs, so the
+        # noisy reading is rectified and quantized after the noise is added,
+        # as the servo would.
+        cur = self.obs_slice("current")
+        obs = obs.at[cur].set(jp.round(jp.abs(obs[cur]) / CURRENT_LSB) * CURRENT_LSB)
         return obs
 
     # ------------------------------------------------------------------

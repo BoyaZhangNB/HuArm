@@ -1,9 +1,34 @@
-20 - 10 - 5 - 25 - 10 - bow
-
 # HuArm hardware
 
 Six Feetech STS3215 servos on one bus (`/dev/cu.usbmodem5B910265991`, 1 Mbaud,
 `scservo_sdk`). Position is a 12-bit encoder: 4096 ticks per turn, 0.0879° per tick.
+
+**All six are the 12 V STS3215** (30 kg·cm), powered at 12 V. None are the 7.4 V
+(19.5 kg·cm) model, so use only 12 V figures and the 12 V BAM fit
+(`huarm/actuators/feetech_sts3215_12V_m6.json`). The 7.4 V datasheet doesn't apply.
+
+### Torque constant (KT): unresolved
+
+The sim (`ErhuEnv.servo_kt`) and `sts_servo.STS3215_KT` both use BAM's
+**kt = 2.26 N·m/A** (output-referred). The 12 V vendor listings disagree by
+about 2x:
+
+| Source | Stall torque | Stall current | Implied KT |
+|---|---|---|---|
+| BAM m6 fit (12 V) | 12 · 0.97 · kt/R = 6.33 N·m | 12 · 0.97 / R = 2.80 A | **2.26 N·m/A** |
+| 12 V listings (RobotShop, DFRobot) | 30 kg·cm = 2.94 N·m | 2.7 A | **1.09 N·m/A** |
+
+Both agree on the stall current, about 2.7–2.8 A. They disagree on the torque that
+current produces. The BAM figure extrapolates past its fit, since the fit isn't
+taken at stall. The datasheet figure is net output after gearbox losses, and the
+"stall current" may be measured on the supply side. Neither settles it, and I
+couldn't get Feetech's own 12 V datasheet.
+
+**Measure it.** Hold servo 3 still against a known weight on a known lever arm.
+Read the present current (addr 69). KT = (m · g · r) / I. Then set it in both
+places, `servo_kt` in the training config and `--frog-kt` here. Keep them equal:
+a wrong KT scales the policy's current observation and the torque that
+`ServoTorque` produces by the same factor.
 
 ## Servo ↔ joint map
 
@@ -64,7 +89,7 @@ Teleop commands at most the intersection of the swept range, minus a 30-tick
 | `joint3` | ±109.2°         |
 | `joint4` | ±147.8°         |
 
-These values are in `JOINTS` in `teleop.py`. Each joint stores the raw sweep and
+These values are in `JOINTS` in `sts_servo.py`. Each joint stores the raw sweep and
 an optional `anchor`, and the zero point is calculated from those.
 
 ### Caveats
@@ -86,15 +111,18 @@ an optional `anchor`, and the zero point is calculated from those.
   sweep doesn't cross 0. Then re-measure.
 - **`joint5`'s 112° limit depends on the pose** (link4 hits the base mount). Teleop
   keeps the XML's conservative 112° for every pose.
-- **Servo 3 was not swept.** Teleop holds it at 1998 and ignores the phone's
-  `torque` field.
+- **Servo 3 was not swept.** Teleop treats tick 1998 as frog angle 0 (unverified) with
+  `sign = +1` (checked on the bench) and keeps its goals within `--frog-range`
+  (±30° by default). Sweep it and check its sign with `--monitor` before
+  widening that range. `--hold-frog` holds it at 1998 and ignores `torque`.
 
 ## Scripts
 
 | Script              | Purpose |
 |---------------------|---------|
-| `test_servo.py`     | Bus scan plus a basic move and status read for one servo |
-| `config_id.py`      | Change a servo's ID (writes EEPROM) |
+| `sts_servo.py`      | Shared module: servo calibration (`JOINTS`, `FROG`), register helpers and `ServoTorque`, the torque loop below |
+| `test_servo.py`     | `--scan`; `--id N` prints status; `--id N --torque T` runs torque control on one servo (type new torques while it runs) |
+| `config_registers.py` | Read/write any servo register by name, e.g. `--id 3 P=4` or `--id 6 ID=1` (EEPROM writes are unlocked, locked and read back) |
 | `plot_positions.py` | Live per-servo range bars: sweep joints by hand to measure their range |
 | `teleop.py`         | Phone teleoperation of the real arm (see below) |
 
@@ -118,6 +146,34 @@ never changes the axes. On reset, the app records the phone's yaw (`heading`, se
 then the direction the phone's top edge pointed when reset was pressed (or the
 back camera's direction if the phone was upright). Turning the phone afterwards
 does not change the axes until the next reset. The sim `teleop.py` ignores `heading`.
+
+**Bow frog torque.** The phone's `torque` field (N·m, clipped to
+`--frog-max-torque`, default ±1 like the sim's `bow_frog_motor`) drives servo 3
+as a torque source. The STS3215 only offers position control, so torque is made
+with closed-loop current control through the servo's position loop:
+
+```
+I_des  = tau_des / KT                       # KT = 2.26 N·m/A (BAM m6 kt, 12 V STS3215)
+I_meas = |current draw (addr 69) × 6.5 mA| · sign(goal − present)
+e      = I_des / stiffness + ∫ (I_des − I_meas) / (stiffness · ti) dt   # clipped to ±--frog-max-err
+q_des  = q + e                              # goal offset from the present angle
+```
+
+The servo pushes with a current that grows with its position error, so
+placing the goal `e` beyond the present angle gives the torque you ask for. The
+stiffness comes from the BAM model in
+`huarm/actuators/feetech_sts3215_12V_m6.json`, at zero velocity:
+`vin · P · error_gain · error_gain_ratio / R = 12 · P · 0.166 · 1.074 / 4.158 Ω`.
+At P = 32 (the arm servos) that is 37.2 N·m/rad, the same as `arm_v2.xml`.
+Servo 3 runs at **P = 4**, which gives 2.06 A/rad (4.65 N·m/rad), so 1 N·m
+needs a goal offset of about 12°. Teleop reads P from servo 3 at startup. Set it with
+`python hardware/config_registers.py --id 3 P=4`. The integral term
+(time constant `--frog-ti`, default 0.2 s) corrects for friction, back-EMF and
+model error from the measured current. `--frog-kt` and `--frog-stiffness`
+override the model values. `torque = 0`, or a stopped
+stream, servoes the current to zero, which leaves the hinge back-drivable like
+the sim's passive hinge. The goal goes out every loop at max servo
+speed/acceleration. On Ctrl-C the frog's goal is set to its present position.
 
 `reset` re-reads the servos and re-arms the origin and the axes. Nothing teleports. When
 `collect` is on, each step's measured and commanded joint angles and ticks, the
