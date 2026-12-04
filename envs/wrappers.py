@@ -151,7 +151,7 @@ class AutoResetWrapper(Wrapper):
             where_done, reset_state.pipeline_state, state.pipeline_state
         )
         obs = where_done(reset_state.obs, state.obs)
-        # Splice every other per-episode info field (dr_params, action/force
+        # Splice every other per-episode info field (dr_params, action
         # history, contact_steps, ...) the same way, so they stay in sync
         # with pipeline_state/obs instead of bleeding stale values from the
         # just-finished episode across the auto-reset boundary.

@@ -13,8 +13,6 @@ def main(xml_path):
 
     model, data = init_huarm(model, data)
 
-    tension_print_interval = 0.5
-    next_tension_print = 0
 
     with mujoco.viewer.launch_passive(model, data) as viewer:
         viewer.sync()
@@ -30,13 +28,6 @@ def main(xml_path):
 
             mujoco.mj_step(model, data)
             viewer.sync()
-
-            if data.time >= next_tension_print:
-                next_tension_print = data.time + tension_print_interval
-                sensor_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "bow_arm_contact")
-                if sensor_id >= 0:
-                    force = data.sensor("bow_arm_contact").data.copy()
-                    print(f"t={data.time:6.3f} bow-arm contact force: {force} [N]")
 
 
 if __name__ == "__main__":

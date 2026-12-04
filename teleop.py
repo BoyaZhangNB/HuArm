@@ -28,7 +28,7 @@ handling below), and applied through `ErhuEnv.step` -- never by poking
 reward/termination bookkeeping, and observation vector stay bit-for-bit
 identical to what the trained policy sees. That matters for imitation
 learning: a BC/DAgger policy trained on these demos will be fed the exact
-same `obs` layout (including the action/force history stacks) and must
+same `obs` layout (including the action history stack) and must
 reproduce actions in the exact same space.
 
 Protocol semantics, chosen for demo collection:

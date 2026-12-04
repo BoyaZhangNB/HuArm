@@ -44,8 +44,4 @@
       </body>
           </body>
   </worldbody>
-
-  <sensor>
-    <force name="bow_arm_contact" site="bow_frog_site"/>
-  </sensor>
 </mujoco>

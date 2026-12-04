@@ -87,11 +87,8 @@ def forbidden_area_distance(mjx_model: mjx.Model, data: mjx.Data) -> jax.Array:
 # error plus a slowly drifting bias, because a real sensor has both.
 #
 # The blocks below are the ones `_get_obs` perturbs. The scripted reference
-# values are commands rather than measurements, so they stay exact. The
-# history blocks are not perturbed *again* here, but `force_history` is not
-# clean either: `step` writes the noisy measurement into it as it is
-# observed, which is what a policy reading a real sensor's history would
-# have (actions are known exactly, so `action_history` is exact).
+# values are commands rather than measurements, so they stay exact, and
+# actions are known exactly, so `action_history` is exact too.
 # ---------------------------------------------------------------------------
 
 DEFAULT_OBS_NOISE = {
@@ -102,8 +99,6 @@ DEFAULT_OBS_NOISE = {
     # erhu/bow poses, m -- vision-estimated at inference time, so a jittery
     # reading on top of a slowly drifting calibration offset
     "pose": ({"kind": "white", "scale": 0.002}, {"kind": "pink", "scale": 0.004}),
-    # bow-mount load cell, N -- sensor noise plus thermal zero drift
-    "force": ({"kind": "white", "scale": 0.05}, {"kind": "pink", "scale": 0.025}),
     # STS3215 present-current register, A -- a couple of LSBs of read noise
     # plus a slow offset drift (verify on hardware)
     "current": ({"kind": "white", "scale": 0.01}, {"kind": "pink", "scale": 0.005}),
@@ -294,16 +289,6 @@ class ErhuEnv(MjxEnv):
         self._bow_hair_frog_site = sid("bow_hair_frog_site")
         self._bow_hair_tip_site = sid("bow_hair_tip_site")
 
-        self._bow_frog_site_id = sid("bow_frog_site")
-        self._end_effector_id = bid("end_effector")
-
-        sensor_id = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SENSOR, "bow_arm_contact")
-        self._force_adr = int(m.sensor_adr[sensor_id])
-        self._force_raw_dim = int(m.sensor_dim[sensor_id])
-        # obs/force_history carry the sensor projected down to a scalar --
-        # see `_axial_force`.
-        self._force_dim = 1
-
         # Number of contact slots mjx allocates per step -- static (fixed by
         # the model), so it's safe to unroll a Python loop over it inside
         # jit when reading per-contact forces (mjx.contact_force takes a
@@ -353,7 +338,7 @@ class ErhuEnv(MjxEnv):
         # With `observe_poses=False` (the default) the policy gets no erhu or
         # bow pose at all -- no sound-box position, no bow position/orientation
         # relative to the instrument. It has to infer where the instrument is
-        # from proprioception (qpos/qvel), the bow-mount force and the history
+        # from proprioception (qpos/qvel), servo current and the history
         # blocks. The poses are still simulated and still drive the reward,
         # termination and scripted reference; they're just not observed.
         measured = {
@@ -365,7 +350,6 @@ class ErhuEnv(MjxEnv):
             measured["pose"] = 16
         # Present current of every servo, actuator order -- see `_present_current`.
         measured["current"] = m.nu
-        measured["force"] = self._force_dim
         self.obs_layout = {
             **measured,
             "desired_velocity": 1,
@@ -373,7 +357,6 @@ class ErhuEnv(MjxEnv):
             "forbidden_dist": 1,
             "frog_torque": 1,
             "action_history": n_stack * self.action_size,
-            "force_history": n_stack * self._force_dim,
         }
 
         # Observation noise, over the measurement prefix of the layout above.
@@ -496,24 +479,6 @@ class ErhuEnv(MjxEnv):
         min_dist = jp.min(jp.where(active, dist, jp.inf))
         return touching, min_dist
 
-    def _axial_force(self, data: mjx.Data) -> jax.Array:
-        """Scalar, signed reaction force at the bow-frog joint, projected
-        onto the arm's last-link axis (the direction from joint4/end_effector
-        along the final rigid link, i.e. the arm's reach direction) --
-        rather than the raw 3-axis sensor vector.
-
-        The `bow_arm_contact` force sensor reports its 3-vector in the
-        `bow_frog_site` local frame, so it's rotated to world before being
-        projected onto that axis.
-        """
-        force_local = data.sensordata[self._force_adr:self._force_adr + self._force_raw_dim]
-        force_world = data.site_xmat[self._bow_frog_site_id].reshape(3, 3) @ force_local
-        # end_effector shares joint4_body's orientation (zero relative
-        # rotation between them); the last link runs from joint4_body to
-        # end_effector along that frame's local -x.
-        axis_world = -data.xmat[self._end_effector_id].reshape(3, 3)[:, 0]
-        return jp.dot(force_world, axis_world)
-
     def _present_current(self, data: mjx.Data) -> jax.Array:
         """Each servo's winding current (A), actuator order, before sensor
         noise and quantization -- what the STS3215 present-current register
@@ -573,7 +538,6 @@ class ErhuEnv(MjxEnv):
             # applied to the model every step, see `effective_model`.
             "erhu_drift": drift,
             "action_history": jp.zeros((self.n_stack, self.action_size)),
-            "force_history": jp.zeros((self.n_stack, self._force_dim)),
             "prev_bow_mid_local": self._relative(mid, self._erhu_root_id, data),
             "contact_steps": jp.asarray(0.0),
             "bow_a_force_ema": jp.asarray(0.0),
@@ -597,7 +561,6 @@ class ErhuEnv(MjxEnv):
         # pytree between the initial carry and the scanned output.
         metrics = {
             "joint_positions": data.qpos,
-            "force_mag": jp.asarray(0.0, dtype=jp.float32),
             "max_contact_force": jp.asarray(0.0, dtype=jp.float32),
             "bow_a_force": jp.asarray(0.0, dtype=jp.float32),
             "bow_a_force_ema": jp.asarray(0.0, dtype=jp.float32),
@@ -635,8 +598,6 @@ class ErhuEnv(MjxEnv):
 
         current = self._present_current(data)
 
-        force = self._axial_force(data)
-
         bow_x = self._bow_stroke_position(data)
         desired_velocity, desired_pressure = desired_velocity_and_pressure(
             data, info, bow_x, self.traj_v_limit, self.traj_p_min, self.traj_p_max
@@ -647,7 +608,6 @@ class ErhuEnv(MjxEnv):
             qpos, qvel,
             *pose,
             current,
-            jp.reshape(force, (1,)),
             jp.reshape(desired_velocity, (1,)), jp.reshape(desired_pressure, (1,)),
             jp.reshape(forbidden_dist, (1,)),
             # Current bow_frog_hinge motor torque (N*m) that action[5] is a
@@ -657,7 +617,6 @@ class ErhuEnv(MjxEnv):
             # action_history.
             jp.reshape(data.ctrl[self._frog_aid], (1,)),
             info["action_history"].reshape(-1),
-            info["force_history"].reshape(-1),
         ])
         # Sensor noise, covering the measurement blocks above (everything up
         # to `desired_velocity`) -- drawn once per step into info so the
@@ -677,9 +636,6 @@ class ErhuEnv(MjxEnv):
     # contained.
     # ------------------------------------------------------------------
     def _step_kinematics(self, data: mjx.Data, info: Dict[str, Any], model: mjx.Model) -> Dict[str, jax.Array]:
-        # Sensor force, projected to a uni-directional scalar -- see `_axial_force`.
-        force = self._axial_force(data)
-        force_mag = jp.abs(force)
         # Both are magnitudes
         max_contact_force = self._max_contact_force(data, model)
         bow_a_force = self._bow_hair_a_string_force(data, model)
@@ -728,8 +684,6 @@ class ErhuEnv(MjxEnv):
         forbidden_dist = forbidden_area_distance(model, data)
 
         return dict(
-            force=force,
-            force_mag=force_mag,
             max_contact_force=max_contact_force,
             bow_a_force=bow_a_force,
             bow_a_force_ema=bow_a_force_ema,
@@ -784,7 +738,7 @@ class ErhuEnv(MjxEnv):
 
     def _reward_contact_penalty(self, k: Dict[str, jax.Array]) -> jax.Array:
         """Penalize the largest contact force in the scene above the soft
-        safety threshold `f_safe` (not just force at the bow-mount sensor)."""
+        safety threshold `f_safe`."""
         return jp.maximum(-1, -jp.square(jp.maximum(0.0, k["max_contact_force"] - self.f_safe)))
 
     def _reward_forbidden(self, k: Dict[str, jax.Array]) -> jax.Array:
@@ -878,19 +832,8 @@ class ErhuEnv(MjxEnv):
         info["contact_steps"] = k["contact_steps"]
         info["bow_a_force_ema"] = k["bow_a_force_ema"]
         info["bow_vel_ema"] = k["bow_vel_ema"]
-        # Draw this step's sensor noise before the force history is written:
-        # the history holds what the load cell *reported*, i.e. the same
-        # noisy value this step's observation carries in its force slot, so
-        # the policy sees the same kind of signal in the history at
-        # inference time as it does in training. `_get_obs` adds no further
-        # noise to the history block -- see `DEFAULT_OBS_NOISE`.
+        # Draw this step's sensor noise -- see `DEFAULT_OBS_NOISE`.
         info.update(utils_noise.step_noise_info(info, self.obs_noise))
-        measured_force = jp.reshape(k["force"], (self._force_dim,)) + self.obs_noise.block(
-            info["obs_noise"], "force"
-        )
-        info["force_history"] = jp.concatenate(
-            [info["force_history"][1:], measured_force[None, :]], axis=0
-        )
 
         obs = self._get_obs(data, info, model)
 
@@ -911,7 +854,6 @@ class ErhuEnv(MjxEnv):
 
         metrics = {
             "joint_positions": data.qpos,
-            "force_mag": k["force_mag"],
             "max_contact_force": k["max_contact_force"],
             "bow_a_force": k["bow_a_force"],
             "bow_a_force_ema": k["bow_a_force_ema"],

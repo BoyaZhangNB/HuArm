@@ -21,7 +21,7 @@ env:
   #   dr_config: {enabled: false}            # no physics randomization
   #   dr_config: {bow_mass_range: [0.5, 1.5]}
   #   obs_noise_scale: 0.0                   # no observation noise
-  #   obs_noise: {force: [{kind: white, scale: 0.1}]}
+  #   obs_noise: {current: [{kind: white, scale: 0.02}]}
   max_ctrl_delta: 0.25
 
 agent:

@@ -10,7 +10,7 @@ Noise types
     pink     Ornstein-Uhlenbeck drift, s <- a*s + sqrt(1 - a^2)*eps, i.e.
              temporally correlated noise with stationary std `scale`. A high
              `alpha` (0.99 at 25 Hz is a ~4 s correlation time) models the
-             slow zero drift of a real encoder or load cell far better than
+             slow zero drift of a real encoder or current sensor far better than
              independent white noise does.
 
 Two further types from the same taxonomy apply to observations `ErhuEnv`
