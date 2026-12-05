@@ -509,8 +509,15 @@ class ErhuEnv(MjxEnv):
         return jp.max(self._contact_force_mags(data, model), initial=0.0)
 
     def _bow_hair_a_string_force(self, data: mjx.Data, model: mjx.Model) -> jax.Array:
-        """Contact force magnitude between the bow hair and the A-string
-        specifically"""
+        """Total normal force between the bow hair and the A-string (N).
+
+        MJX often resolves one hair/string touch as two contact points that
+        share the load, so this sums the normal component over every
+        hair/A contact -- the force the string actually feels, and what the
+        hinge torque balances. (Taking the largest single point instead
+        under-reads it by a pose-dependent ~40%, so a policy trained on that
+        would press ~1.6x too hard on the real string.)
+        """
         contact = _get_contact(data)
         g1, g2 = contact.geom[:, 0], contact.geom[:, 1]
         is_pair = (
@@ -518,8 +525,11 @@ class ErhuEnv(MjxEnv):
         ) | (
             (g2 == self._bow_hair_geom_id) & (g1 == self._string_a_geom_id)
         )
-        mags = jp.where(is_pair, self._contact_force_mags(data, model), 0.0)
-        return jp.max(mags, initial=0.0)
+        fn = jp.stack([
+            mjx_support.contact_force(model, data, i)[0]
+            for i in range(self._ncon)
+        ])
+        return jp.sum(jp.where(is_pair, jp.maximum(fn, 0.0), 0.0))
 
     # ------------------------------------------------------------------
     def reset(self, rng: jax.Array) -> State:
