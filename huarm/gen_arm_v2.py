@@ -200,7 +200,7 @@ xml = f'''<mujoco model="erhu_arm_v2">
     </asset>
 
     <worldbody>
-        <body name="base" pos="0.3 -0.3 1" childclass="arm" euler="0 0 -2.3708">
+        <body name="base" pos="0 0 1" childclass="arm" euler="0 0 3.14">
             {link_geom('base_mount', 'base')}
             {link_geom('clips_j1', 'base')}
             {servo_geom('j1', 'base')}

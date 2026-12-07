@@ -7,9 +7,10 @@ UDPReceiver/TCPReceiver are reused; the UDP one also reads `heading`):
     ControlPacket  (TCP):  {"reset": bool, "collect": bool}   newline-delimited
 
 (x, y, z) is an end-effector displacement relative to where the EE was when
-`reset` last arrived. Only the phone's yaw at reset affects the axes: x/y/z come
-from ARKit's gravity-aligned frame (tilt never enters), and (x, z) is rotated
-by -heading, the phone's yaw captured at the last reset, so "forward" is
+`reset` last arrived, in the robot's axes (+x forward, +y left, +z up; the app
+converts from ARKit). Only the phone's yaw at reset affects the axes: x/y/z come
+from ARKit's gravity-aligned frame (tilt never enters), and (x, y) is rotated
+about +z by -heading, the phone's yaw captured at the last reset, so "forward" is
 wherever the phone's top edge pointed when reset was pressed (see
 `level_offset`). Packets without `heading` (older app) are treated as heading 0. Each loop it is solved with the same damped-least-squares
 IK (`utils.jacobian_ik`) on the `huarm/arm_v2.xml` kinematics into the five arm
@@ -83,14 +84,14 @@ class UDPReceiver(_SimUDPReceiver):
 
 
 def level_offset(pkt: dict) -> np.ndarray:
-    """Phone displacement in the yaw-at-reset frame, ARKit axes (x right,
-    y up, -z forward). ARKit's world frame is already gravity-aligned, so
-    rotating (x, z) about +y by -heading leaves only the phone's yaw at the
+    """Phone displacement in the yaw-at-reset frame, robot axes (x forward,
+    y left, z up). ARKit's world frame is already gravity-aligned, so
+    rotating (x, y) about +z by -heading leaves only the phone's yaw at the
     last reset: the phone's tilt, and its yaw since reset, never change the
     axes."""
     c, s = math.cos(pkt["heading"]), math.sin(pkt["heading"])
     x, y, z = pkt["x"], pkt["y"], pkt["z"]
-    return np.array([c * x - s * z, y, s * x + c * z])
+    return np.array([c * x + s * y, -s * x + c * y, z])
 
 class Arm:
     def __init__(self, port: str, baud: int, speed: int, acc: int):
@@ -283,7 +284,7 @@ def main():
     p.add_argument("--max-ee-speed", type=float, default=0.15, help="max speed of the EE target, m/s")
     p.add_argument("--smooth-tau", type=float, default=0.08,
                    help="time constant of the EE target low-pass filter, s (0 = off)")
-    p.add_argument("--stale-after", type=float, default=0.25,
+    p.add_argument("--stale-after", type=float, default=1,
                    help="no position packet for this long = stream stopped; hold, and re-anchor when it resumes, s")
     p.add_argument("--speed", type=int, default=2000, help="servo goal speed, ticks/s (0 = servo max)")
     p.add_argument("--acc", type=int, default=50, help="servo acceleration (0 = servo max)")
@@ -412,8 +413,7 @@ def main():
                 frog_goal = frog.step(pkt["torque"] if fresh else 0.0, frog_ticks, frog_i, dt)
 
             if fresh:
-                x, y, z = level_offset(pkt)
-                op = np.array([x, -z, y])
+                op = level_offset(pkt)
                 if not anchored:
                     ee_origin = kin.fk(q_cmd)
                     ee_target = ee_origin.copy()

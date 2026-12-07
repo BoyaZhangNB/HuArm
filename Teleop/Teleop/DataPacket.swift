@@ -18,11 +18,12 @@
 //  PositionPacket, one JSON object per UDP datagram:
 //  {"x": <float>, "y": <float>, "z": <float>, "torque": <float>, "heading": <float>}
 //
-//  x/y/z is the phone's displacement since the last reset in ARKit's
-//  gravity-aligned world frame (+y up), so phone tilt never changes it.
-//  heading is the phone's yaw (rad, about +y) captured at that same reset
-//  (see ARPositionManager.headingOf). hardware/teleop.py rotates (x, z) by
-//  -heading so the axes follow the way the phone faced at reset; the sim
+//  x/y/z is the phone's displacement since the last reset in the robot/sim
+//  convention -- +x forward, +y left, +z up -- taken from ARKit's
+//  gravity-aligned world frame, so phone tilt never changes it. heading is
+//  the phone's yaw (rad, about up) captured at that same reset (see
+//  ARPositionManager.headingOf). hardware/teleop.py rotates (x, y) about +z
+//  by -heading so the axes follow the way the phone faced at reset; the sim
 //  teleop.py ignores it.
 //
 //  ControlPacket, one JSON object per newline-terminated TCP send:
@@ -101,7 +102,7 @@ enum RobotDefaults {
 /// off-distribution target the policy never saw.
 enum BowCommandLimits {
     static let velocityLimit: Double = 0.1   // m/s, symmetric
-    static let pressureMax: Double = 3.0     // N
+    static let pressureMax: Double = 1.0     // N
 }
 
 /// Limit of the frog-torque slider. Mirrors the bow_frog_motor ctrlrange in

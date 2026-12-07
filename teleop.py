@@ -10,7 +10,8 @@ the two structs on the operator (Swift) side:
         {"reset": bool, "collect": bool}
 
 (x, y, z) is a desired end-effector displacement *relative to the EE
-position at the moment `reset` last went true* -- not an absolute world
+position at the moment `reset` last went true*, in the sim's world axes
+(+x forward, +y left, +z up; the app converts from ARKit) -- not an absolute world
 coordinate, since the operator has no reason to know the arm's base frame.
 `torque` is the bow_frog_hinge motor torque target the iOS app exposes, in
 N*m within +-ErhuEnv.max_frog_torque (1.0; 0 = passive hinge, see ErhuEnv's
@@ -457,8 +458,8 @@ def main():
     )
     parser.add_argument("--episode-time-limit", type=float, default=1000.0)
     parser.add_argument(
-        "--xml", default="huarm/arm.xml",
-        help="path to the MJCF file to load, e.g. huarm/arm.xml or huarm/arm_spring.xml",
+        "--xml", required=True,
+        help="path to the MJCF file to load (required), e.g. huarm/arm_v2.xml or huarm/arm.xml",
     )
     parser.add_argument(
         "--no-audio", action="store_true",
@@ -572,7 +573,7 @@ def main():
 
                     if not awaiting_reset:
                         offset = np.clip(
-                            [pkt["x"], -pkt["z"], pkt["y"]], -args.max_offset, args.max_offset
+                            [pkt["x"], pkt["y"], pkt["z"]], -args.max_offset, args.max_offset
                         ) / 1.5
                         target = ee_origin + offset
 

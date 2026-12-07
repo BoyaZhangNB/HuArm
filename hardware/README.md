@@ -43,8 +43,9 @@ The MJCF joint names are from `huarm/arm_v2.xml`. Servos are listed from the bas
 | 6        | `joint4`         | z    | -150 .. 150    |
 | 3        | `bow_frog_hinge` | y    | -90 .. 90      |
 
-Servo 3 drives the bow frog hinge. It is position-controlled on the hardware,
-but in the sim the hinge is driven by a torque motor.
+Servo 3 drives the bow frog hinge. In the sim the hinge is driven by a torque
+motor; on the hardware teleop drives it as a torque source too (closed-loop
+current control through its position loop, see **Bow frog torque** below).
 
 ## Measured range and calibration
 
@@ -71,7 +72,7 @@ each sweep is worked out from how the sweep compares with the XML joint range:
 | 4     | `joint5` | 800–2796                     | 175.5° | -10..112°    | -10° stop → 2682 | -10..165.5°      |
 | 5     | `joint3` | 521–3066                     | 223.8° | ±110°        | mid-sweep → 1794     | ±111.9°          |
 | 6     | `joint4` | 318–3742                     | 301.0° | ±150°        | mid-sweep → 2030     | ±150.5°          |
-| 3     | `bow_frog_hinge` | 1998 only (not swept) | —     | ±90°         | held at 1998         | —                |
+| 3     | `bow_frog_hinge` | 1998 only (not swept) | —     | ±90°         | 1998 (provisional)   | ±`--frog-range` (30°) |
 
 All five arm servos turn opposite to the MJCF joint axes (`sign = -1`,
 verified with `--monitor`): increasing ticks means decreasing joint angle. For

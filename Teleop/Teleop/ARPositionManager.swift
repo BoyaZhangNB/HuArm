@@ -12,12 +12,14 @@
 //  to the phone's current location, so the app can be "re-homed" whenever
 //  the operator wants (x,y,z) == (0,0,0) at the current pose.
 //
-//  The world frame is gravity-aligned (+y up), so the phone's tilt never
-//  enters (x, y, z). Its heading (yaw about +y) is fixed by ARKit at session
-//  start, though, so `resetOffset()` also snapshots the phone's current
-//  heading into `heading`. A receiver that rotates (x, z) by -heading gets
-//  displacements in a frame whose -z is "where the phone's top edge pointed
-//  at reset" -- see `headingOf`.
+//  ARKit's world frame is gravity-aligned (x right, y up, -z forward), so
+//  the phone's tilt never enters the position. `offsetPosition` is
+//  re-expressed in the robot/sim convention -- +x forward, +y left, +z up
+//  -- by `toRobotFrame`. ARKit fixes the frame's heading at session start,
+//  though, so `resetOffset()` also snapshots the phone's current heading
+//  (yaw about up) into `heading`. A receiver that rotates (x, y) about +z by
+//  -heading gets displacements whose +x is "where the phone's top edge
+//  pointed at reset" -- see `headingOf`.
 //
 
 import ARKit
@@ -26,6 +28,7 @@ import Combine
 @MainActor
 final class ARPositionManager: NSObject, ObservableObject {
     @Published private(set) var rawPosition = SIMD3<Double>(repeating: 0)
+    /// Displacement since the last reset, robot frame: +x forward, +y left, +z up.
     @Published private(set) var offsetPosition = SIMD3<Double>(repeating: 0)
     /// Phone yaw (rad, about world +y) at the last reset; 0 until the first.
     /// R_y(heading) * (0, 0, -1) is the horizontal direction the phone's top
@@ -80,6 +83,12 @@ final class ARPositionManager: NSObject, ObservableObject {
         heading = rawHeading
     }
 
+    /// ARKit world axes (x right, y up, z back) -> robot/sim axes
+    /// (x forward, y left, z up).
+    nonisolated static func toRobotFrame(_ v: SIMD3<Double>) -> SIMD3<Double> {
+        SIMD3(-v.z, -v.x, v.y)
+    }
+
     /// Yaw of the phone about world +y, ignoring pitch/roll. Uses the
     /// direction of the phone's top edge (ARKit camera -x in portrait),
     /// projected onto the horizontal plane -- well defined when the phone is
@@ -110,7 +119,7 @@ extension ARPositionManager: ARSessionDelegate {
                 self.resetOffset()
                 return
             }
-            self.offsetPosition = raw - self.offset
+            self.offsetPosition = ARPositionManager.toRobotFrame(raw - self.offset)
             switch tracking {
             case .normal:
                 self.trackingStateDescription = "Normal"

@@ -106,7 +106,7 @@
     </asset>
 
     <worldbody>
-        <body name="base" pos="0.3 -0.3 1" childclass="arm" euler="0 0 -2.3708">
+        <body name="base" pos="0 0 1" childclass="arm" euler="0 0 3.14">
             <geom name="base_mount_geom" class="arm_visual" mesh="base_mount" mass="0.0392" pos="0 0 0" rgba="0.82 0.80 0.76 1"/>
             <geom name="clips_j1_geom" class="arm_visual" mesh="clips_j1" mass="0.0004" pos="0 0 0" rgba="0.82 0.80 0.76 1"/>
             <geom name="servo_j1_geom" class="arm_visual" mesh="sts3215" mass="0.055" pos="0 0 0.0125" quat="0.5 -0.5 0.5 0.5" rgba="0.12 0.12 0.13 1"/>
