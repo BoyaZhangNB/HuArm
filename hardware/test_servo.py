@@ -28,21 +28,20 @@ import time
 from scservo_sdk import COMM_SUCCESS, PortHandler, sms_sts
 
 from sts_servo import (
-    CALIBRATED, FROG, STS3215_KT, Joint, ServoTorque, joint_limits_rad, read_p_coef, read_pos_current,
-    set_torque_enable, ticks_to_rad,
+    CALIBRATED, FROG, STS3215_KT, Joint, ServoTorque, joint_limits_rad, motor_current, read_p_coef,
+    read_pos_current, read_pos_current_raw, set_torque_enable, ticks_to_rad,
 )
 
-SMS_STS_PRESENT_LOAD = 60
 SMS_STS_MOVING = 66
 
 
 def print_status(ph, sid, j: Joint):
-    pos, cur = read_pos_current(ph, sid)
-    load_raw, _, _ = ph.read2ByteTxRx(sid, SMS_STS_PRESENT_LOAD)
-    load = (load_raw & 0x3FF) / 10 * (-1 if load_raw & 0x400 else 1)  # bit 10 = direction
+    pos, i_supply, duty, vin = read_pos_current_raw(ph, sid)
+    i_motor = motor_current(i_supply, duty, vin)
     moving, _, _ = ph.read1ByteTxRx(sid, SMS_STS_MOVING)
     print(f"pos {pos:4d} ticks = {math.degrees(ticks_to_rad(j, pos)):7.1f}° ({j.name}) | "
-          f"load {load:6.1f}% | current {cur * 1000:6.1f} mA | moving {'yes' if moving else 'no'}",
+          f"duty {duty * 100:+6.1f}% | I_supply {i_supply * 1000:6.1f} mA  I_motor {i_motor * 1000:6.1f} mA | "
+          f"{vin:4.1f} V | moving {'yes' if moving else 'no'}",
           end="\r", flush=True)
 
 
@@ -70,7 +69,7 @@ def run_torque(ph, sid, j: Joint, args):
     p_coef = read_p_coef(ph, sid)
     ctl = ServoTorque.from_model(j, p_coef, args.max_torque, math.radians(args.max_err), q_lo, q_hi,
                                  kt=args.kt,
-                                 stiffness=args.stiffness, ti=args.ti)
+                                 stiffness=args.stiffness)
     print(f"servo {sid} ({j.name}): P = {p_coef} -> {ctl.stiffness:.2f} A/rad, KT {ctl.kt:.2f} N*m/A, "
           f"goal range {math.degrees(q_lo):.1f}..{math.degrees(q_hi):.1f}°")
 
@@ -84,11 +83,12 @@ def run_torque(ph, sid, j: Joint, args):
     try:
         while not state["quit"]:
             t0 = time.time()
-            ticks, i_abs = read_pos_current(ph, sid)
-            goal = ctl.step(state["tau"], ticks, i_abs, dt)
+            ticks, i_supply, duty, vin = read_pos_current_raw(ph, sid)
+            goal = ctl.step(state["tau"], ticks, motor_current(i_supply, duty, vin))
             ph.WritePosEx(sid, goal, 0, 0)  # max speed/acc: the goal is a force setpoint
             print(f"tau_des {ctl.tau_des:+.3f} N*m | I_des {ctl.i_des:+.3f} A  I_meas {ctl.i_meas:+.3f} A "
-                  f"(~{ctl.i_meas * ctl.kt:+.3f} N*m) | q {math.degrees(ctl.q):7.1f}°  "
+                  f"(~{ctl.i_meas * ctl.kt:+.3f} N*m; supply {i_supply:.3f} A) | duty {duty * 100:+6.1f}% | "
+                  f"q {math.degrees(ctl.q):7.1f}°  "
                   f"goal {goal:4d} ({goal - ticks:+d} ticks){'  LIMIT' if ctl.at_limit else '       '}",
                   end="\r", flush=True)
             time.sleep(max(0.0, dt - (time.time() - t0)))
@@ -115,7 +115,6 @@ def main():
     p.add_argument("--kt", type=float, default=STS3215_KT, help="torque constant, N*m/A (default: BAM m6 kt)")
     p.add_argument("--stiffness", type=float, default=None,
                    help="current per rad of position error, A/rad (default: BAM model at the servo's P)")
-    p.add_argument("--ti", type=float, default=0.2, help="integral time constant of the current loop, s")
     p.add_argument("--rate", type=float, default=50.0, help="loop rate, Hz")
     args = p.parse_args()
 

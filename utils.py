@@ -268,7 +268,7 @@ def weighted_point_and_jacobian(model, data, body_points, dof_idxs):
 def jacobian_ik(model, data, body_points, target_pos, joint_names,
                 max_iters=200, damping=1e-2, step_clip=0.1, tol=1e-4,
                 angle_body=None, angle_local_dir=None, target_angle=None,
-                angle_weight=1.0, angle_tol=1e-3):
+                angle_weight=1.0, angle_tol=1e-3, joint_posture=None):
     """
     Damped-least-squares IK to position specified target point combination,
     optionally augmented with a single angle-to-ground constraint.
@@ -298,8 +298,17 @@ def jacobian_ik(model, data, body_points, target_pos, joint_names,
     position error norm < tol and, when the angle constraint is enabled, the
     angle error < angle_tol.
 
-    If `target_angle` is None (the default), behavior is unchanged from
-    plain position-only IK.
+    `joint_posture` is an optional list of (joint_name, neutral, tolerance,
+    weight) tuples (radians) that softly keeps a joint near a neutral angle.
+    It is a dead band: while |q - neutral| <= tolerance the term is inactive
+    (no row is added, so the joint moves freely); once outside, one row is
+    stacked -- error = distance back to the band edge, Jacobian = a unit
+    vector on that joint's column -- both scaled by `weight`, exactly like
+    the angle row. The joint must be in `joint_names`. Convergence also
+    requires every posture joint to be inside its band.
+
+    If `target_angle` is None and `joint_posture` is None (the defaults),
+    behavior is unchanged from plain position-only IK.
     """
     jids = [mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, jn) for jn in joint_names]
     dof_idxs = [model.jnt_dofadr[jid] for jid in jids]
@@ -326,22 +335,45 @@ def jacobian_ik(model, data, body_points, target_pos, joint_names,
         dangle_dq = duz_dq / denom
         return target_angle - current_angle, dangle_dq
 
+    posture = []  # (column in joint_names, qpos index, neutral, tolerance, weight)
+    for jn, neutral, ptol, w in (joint_posture or []):
+        if jn not in joint_names:
+            raise ValueError(f"joint_posture joint {jn!r} is not in joint_names")
+        col = list(joint_names).index(jn)
+        posture.append((col, qpos_idxs[col], float(neutral), float(ptol), float(w)))
+
+    def _posture_rows():
+        errs, rows = [], []
+        for col, qidx, neutral, ptol, w in posture:
+            dev = data.qpos[qidx] - neutral
+            if abs(dev) <= ptol:
+                continue
+            row = np.zeros(len(dof_idxs))
+            row[col] = w
+            errs.append(w * (np.sign(dev) * ptol - dev))  # back to the band edge
+            rows.append(row)
+        return errs, rows
+
     for it in range(max_iters):
         mujoco.mj_forward(model, data)
         point, J = weighted_point_and_jacobian(model, data, body_points, dof_idxs)
         pos_err = target_pos - point
         pos_err_norm = np.linalg.norm(pos_err)
+        p_errs, p_rows = _posture_rows()
 
         if angle_bid is None:
-            if pos_err_norm < tol:
+            if pos_err_norm < tol and not p_errs:
                 return it, pos_err_norm
             err, Jfull = pos_err, J
         else:
             angle_err, dangle_dq = _angle_err_and_jac()
-            if pos_err_norm < tol and abs(angle_err) < angle_tol:
+            if pos_err_norm < tol and abs(angle_err) < angle_tol and not p_errs:
                 return it, pos_err_norm, angle_err
             err = np.concatenate([pos_err, [angle_weight * angle_err]])
             Jfull = np.concatenate([J, (angle_weight * dangle_dq).reshape(1, -1)], axis=0)
+        if p_errs:
+            err = np.concatenate([err, p_errs])
+            Jfull = np.concatenate([Jfull, np.array(p_rows)], axis=0)
 
         dtheta = Jfull.T @ np.linalg.solve(
             Jfull @ Jfull.T + damping**2 * np.eye(Jfull.shape[0]), err

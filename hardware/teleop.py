@@ -27,8 +27,12 @@ Differences from the sim version:
     target is then low-pass filtered (--smooth-tau) and speed-limited
     (--max-ee-speed) before IK. While the stream is stopped the arm holds.
   - `torque` drives the bow_frog_hinge servo (ID 3) as a torque source, the
-    way the sim's bow_frog_motor does: closed-loop current control through the
-    servo's position loop, I_des = tau_des / KT (see `sts_servo.ServoTorque`).
+    way the sim's bow_frog_motor does: open-loop through the servo's position
+    loop, goal offset = (tau_des / KT) / stiffness (see `sts_servo.ServoTorque`).
+    While the commanded torque is zero (|torque| <= --frog-deadband, or the
+    stream is stopped) servo 3's torque is switched off, leaving the hinge
+    free apart from the servo's gearbox drag; it is switched back on, with a
+    goal computed from the present angle, as soon as a non-zero torque arrives.
     --hold-frog restores the old behaviour (held at its centre).
   - `collect` records measured/commanded joint angles and raw ticks per step
     (see `Recorder`), not ErhuEnv observations.
@@ -129,14 +133,20 @@ class Arm:
         """Arm goals plus servo 3's goal, in one sync-write. frog_fast sends
         servo 3 its goal at max speed/acceleration (0, 0): under torque
         control the goal is a force setpoint, and the servo's speed profile
-        would only add lag between it and the current it produces."""
+        would only add lag between it and the current it produces.
+        frog_ticks=None leaves servo 3 out (its torque is off, and a goal
+        write could switch it back on)."""
         gsw = self.ph.groupSyncWrite
         gsw.clearParam()
         for j, t in zip(JOINTS, ticks):
             self.ph.SyncWritePosEx(j.sid, int(t), self.speed, self.acc)
-        fs, fa = (0, 0) if frog_fast else (self.speed, self.acc)
-        self.ph.SyncWritePosEx(FROG.sid, int(frog_ticks), fs, fa)
+        if frog_ticks is not None:
+            fs, fa = (0, 0) if frog_fast else (self.speed, self.acc)
+            self.ph.SyncWritePosEx(FROG.sid, int(frog_ticks), fs, fa)
         gsw.txPacket()
+
+    def frog_torque(self, on: bool):
+        set_torque_enable(self.ph, FROG.sid, on)
 
     def torque(self, on: bool):
         for j in (*JOINTS, FROG):
@@ -150,7 +160,10 @@ class Kinematics:
     """arm_v2.xml forward kinematics + IK, with the IK joint ranges narrowed
     to what the hardware can actually be commanded to."""
 
-    def __init__(self, xml: Path):
+    def __init__(self, xml: Path, posture=None):
+        # posture: list of (joint_name, neutral, tolerance, weight), radians --
+        # soft dead-band pull toward a neutral angle, see utils.jacobian_ik.
+        self.posture = posture
         self.model = mujoco.MjModel.from_xml_path(str(xml))
         self.data = mujoco.MjData(self.model)
         self.names = [j.name for j in JOINTS]
@@ -178,7 +191,8 @@ class Kinematics:
     def ik(self, q_seed, target) -> np.ndarray:
         self.data.qpos[self.qadr] = q_seed
         jacobian_ik(self.model, self.data, [("end_effector", np.zeros(3), 1.0)], target,
-                    self.names, max_iters=20, damping=1e-2, step_clip=0.05, tol=1e-4)
+                    self.names, max_iters=20, damping=1e-2, step_clip=0.05, tol=1e-4,
+                    joint_posture=self.posture)
         return self.data.qpos[self.qadr].copy()
 
 
@@ -186,7 +200,7 @@ class Recorder:
     """One .npz per collected episode."""
 
     KEYS = ("t", "q_meas", "q_cmd", "ticks_meas", "ticks_cmd", "ee_target", "ee_origin", "operator",
-            "frog_q_meas", "frog_tau_des", "frog_i_des", "frog_i_meas", "frog_ticks_cmd")
+            "frog_q_meas", "frog_tau_des", "frog_i_des", "frog_i_meas", "frog_ticks_cmd", "frog_on")
 
     def __init__(self, out_dir: Path):
         self.out_dir, self.buf = out_dir, None
@@ -281,6 +295,13 @@ def main():
     p.add_argument("--max-offset", type=float, default=0.4, help="clip |x|,|y|,|z| from the operator, m")
     p.add_argument("--scale", type=float, default=1 / 1.5, help="operator offset -> EE offset scale (sim teleop uses 1/1.5)")
     p.add_argument("--max-step", type=float, default=0.05, help="max joint change per loop, rad")
+    p.add_argument("--posture-joint", default="joint4",
+                   help="joint (nearest the frog) the IK keeps near --posture-neutral; '' = off")
+    p.add_argument("--posture-neutral", type=float, default=0.0, help="its neutral angle, deg")
+    p.add_argument("--posture-tol", type=float, default=60.0,
+                   help="dead band around neutral, deg: no pull while inside it")
+    p.add_argument("--posture-weight", type=float, default=0.05,
+                   help="weight of the posture row vs the EE position rows (m vs rad)")
     p.add_argument("--max-ee-speed", type=float, default=0.15, help="max speed of the EE target, m/s")
     p.add_argument("--smooth-tau", type=float, default=0.08,
                    help="time constant of the EE target low-pass filter, s (0 = off)")
@@ -293,17 +314,19 @@ def main():
     p.add_argument("--frog-kt", type=float, default=STS3215_KT,
                    help="servo 3 torque constant at the output shaft, N*m/A (I_des = tau_des / KT); "
                         "default: BAM m6 kt of the 12 V STS3215")
+    p.add_argument("--frog-deadband", type=float, default=0.0,
+                   help="|torque| at or below this (N*m) counts as zero: servo 3's torque is switched off "
+                        "and the hinge is left free")
     p.add_argument("--frog-max-torque", type=float, default=1.0,
                    help="clip |torque| from the operator, N*m (sim bow_frog_motor ctrlrange)")
     p.add_argument("--frog-stiffness", type=float, default=None,
                    help="servo 3's current per rad of position error, A/rad; default: from the BAM model "
                         "and servo 3's P register")
-    p.add_argument("--frog-ti", type=float, default=0.2,
-                   help="time constant of the current loop's integral term, s (ki = 1 / (stiffness * ti))")
     p.add_argument("--frog-max-err", type=float, default=20.0,
                    help="max goal offset from the present frog angle, deg (bounds the torque the servo can be asked for)")
-    p.add_argument("--frog-range", type=float, default=30.0,
-                   help="frog goals are kept within +- this of tick 1998, deg (servo 3 is not swept yet)")
+    p.add_argument("--frog-range", type=float, default=90.0,
+                   help="frog goals are kept within +- this of tick 1998 (neutral), deg; "
+                        "default matches the sim hinge's +-90 deg")
     p.add_argument("--demo-dir", default=str(ROOT / "demonstrations/hardware"))
     p.add_argument("--home", action="store_true", help="move to the all-zero (straight) pose before teleop")
     p.add_argument("--monitor", action="store_true",
@@ -311,7 +334,11 @@ def main():
     p.add_argument("--no-viewer", action="store_true", help="with --monitor: print only, no MuJoCo window")
     args = p.parse_args()
 
-    kin = Kinematics(Path(args.xml))
+    posture = None
+    if args.posture_joint:
+        posture = [(args.posture_joint, math.radians(args.posture_neutral),
+                    math.radians(args.posture_tol), args.posture_weight)]
+    kin = Kinematics(Path(args.xml), posture)
     for j, (lo, hi) in zip(JOINTS, kin.limits()):
         print(f"  {j.name:7s} servo {j.sid}: zero @ {round(j.zero) % TICKS:4d} ticks, "
               f"{math.degrees(lo):7.1f}° .. {math.degrees(hi):6.1f}°")
@@ -334,7 +361,7 @@ def main():
     frog_range = math.radians(args.frog_range)
     frog = ServoTorque.from_model(FROG, p_coef, args.frog_max_torque, math.radians(args.frog_max_err),
                                   -frog_range, frog_range, kt=args.frog_kt,
-                                  stiffness=args.frog_stiffness, ti=args.frog_ti)
+                                  stiffness=args.frog_stiffness)
     print(f"  frog servo {FROG.sid}: P = {p_coef} -> {frog.stiffness:.2f} A/rad, "
           f"{frog.stiffness * frog.kt:.2f} N*m/rad (KT {frog.kt:.2f} N*m/A)")
     if args.home:
@@ -366,6 +393,7 @@ def main():
     anchor_after = time.monotonic()
     op_zero = np.zeros(3)
     ee_target = ee_origin.copy()  # smoothed, rate-limited target actually sent to IK
+    frog_on = True  # servo 3's torque enable, as last set (arm.torque(True) above)
     print(f"Listening: UDP {args.host}:{args.udp_port}, TCP {args.host}:{args.tcp_port}. Ctrl-C to stop.")
 
     try:
@@ -406,11 +434,26 @@ def main():
 
             # Bow frog torque, every loop: the operator's absolute `torque`
             # while the stream is live, 0 (back-drivable hinge) when it isn't.
+            # Zero torque switches servo 3 off entirely (free hinge) rather
+            # than asking its position loop for a zero offset.
             frog_ticks, frog_i = arm.read_frog()
+            frog_enable_now = False
             if args.hold_frog:
                 frog_goal = FROG_HOLD
             else:
-                frog_goal = frog.step(pkt["torque"] if fresh else 0.0, frog_ticks, frog_i, dt)
+                tau_cmd = pkt["torque"] if fresh else 0.0
+                want_on = abs(tau_cmd) > args.frog_deadband
+                if frog_on and not want_on:
+                    arm.frog_torque(False)
+                    frog_on = False
+                elif want_on and not frog_on:
+                    frog_enable_now = True  # after its first goal is written below
+                    frog.goal = None  # the last goal no longer drives the servo
+                if want_on:
+                    frog_goal = frog.step(tau_cmd, frog_ticks, frog_i)
+                else:
+                    frog.step(0.0, frog_ticks, frog_i)  # keep q / tau_des current for the recorder
+                    frog.goal = frog_goal = None
 
             if fresh:
                 op = level_offset(pkt)
@@ -435,6 +478,11 @@ def main():
             # loop keeps running; re-sending an unchanged arm goal is a no-op.
             ticks_cmd = [rad_to_ticks(j, a) for j, a in zip(JOINTS, q_cmd)]
             arm.write_ticks(ticks_cmd, frog_goal, frog_fast=not args.hold_frog)
+            if frog_enable_now:
+                # Its goal (present angle + torque offset) is already written,
+                # so switching torque on can't jump to a stale goal.
+                arm.frog_torque(True)
+                frog_on = True
 
             if fresh and recorder.active:
                 ticks_meas = arm.read_ticks()
@@ -444,7 +492,8 @@ def main():
                     ee_target=ee_target, ee_origin=ee_origin,
                     operator=[pkt["x"], pkt["y"], pkt["z"], pkt["torque"], pkt["heading"]],
                     frog_q_meas=ticks_to_rad(FROG, frog_ticks), frog_tau_des=frog.tau_des,
-                    frog_i_des=frog.i_des, frog_i_meas=frog.i_meas, frog_ticks_cmd=frog_goal,
+                    frog_i_des=frog.i_des, frog_i_meas=frog.i_meas,
+                    frog_ticks_cmd=frog_ticks if frog_goal is None else frog_goal, frog_on=frog_on,
                 )
 
             time.sleep(max(0.0, dt - (time.time() - t0)))
@@ -453,7 +502,8 @@ def main():
         if not args.hold_frog:
             # Don't leave the frog pushing toward a torque-control goal.
             try:
-                arm.write_ticks([rad_to_ticks(j, a) for j, a in zip(JOINTS, q_cmd)], arm.read_frog()[0])
+                arm.write_ticks([rad_to_ticks(j, a) for j, a in zip(JOINTS, q_cmd)],
+                                arm.read_frog()[0] if frog_on else None)
             except RuntimeError as e:
                 print(f"could not park the frog servo: {e}")
     finally:

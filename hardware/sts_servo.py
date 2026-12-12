@@ -5,15 +5,15 @@ Shared by hardware/teleop.py (phone teleop) and hardware/test_servo.py
 (bench tests of one servo). Only needs numpy and scservo_sdk.
 
 Torque control (`ServoTorque`): the STS3215 only offers position control, so
-a torque is made with closed-loop current control. The target current is
+a torque is made open-loop through the position loop. The target current is
 I_des = tau_des / KT, and the servo's goal is set to q_des = q + e, an offset
 from its present angle q, so its own position loop pushes with that current.
-e is a feedforward I_des / stiffness plus an integral of (I_des - I_meas)
-read back from the servo's current register (addr 69, 6.5 mA per unit). KT
-and the stiffness come from the BAM model of the 12 V STS3215
+e is the feedforward I_des / stiffness only: the current register (addr 69,
+6.5 mA per unit) is too coarse to close a loop on, so it is read for logging
+alone. That register is the servo's *supply* current, not its motor current
+(see `motor_current`). KT and the stiffness come from the BAM model of the 12 V STS3215
 (huarm/actuators/feetech_sts3215_12V_m6.json) and the servo's P register
-(set it with hardware/config_registers.py); the integral term trims out
-whatever the model gets wrong.
+(set it with hardware/config_registers.py).
 """
 
 import json
@@ -34,8 +34,14 @@ STOP_MARGIN = 30  # ticks (~2.6 deg) kept clear of each measured hard stop, so t
 SMS_STS_P_COEF = 21            # EEPROM: position loop P
 SMS_STS_TORQUE_ENABLE = 40
 SMS_STS_PRESENT_POSITION = 56
-SMS_STS_PRESENT_CURRENT = 69   # current draw, value * 6.5 mA
+SMS_STS_PRESENT_LOAD = 60      # PWM duty driving the motor, 0.1 % per unit, sign = bit 10
+SMS_STS_PRESENT_VOLTAGE = 62   # supply voltage, 0.1 V per unit (1 byte)
+SMS_STS_PRESENT_CURRENT = 69   # SUPPLY current draw, value * 6.5 mA
 AMP_PER_CURRENT_UNIT = 0.0065
+# Below this |duty| the supply current is a handful of LSBs, and dividing it
+# by the duty amplifies that quantization (1 LSB / 5 % = 0.13 A), so
+# motor_current switches to the BAM stall model there.
+MIN_DUTY_FOR_DIVIDE = 0.05
 
 # BAM m6 identification of the 12 V STS3215 (the same model the sim's arm
 # servos use; see huarm/arm_v2.xml). bam's servo model, at zero velocity:
@@ -44,8 +50,8 @@ AMP_PER_CURRENT_UNIT = 0.0065
 # so in the linear range the servo's current per rad of position error is
 #   vin * P * error_gain * error_gain_ratio / R   (A/rad)
 # -- about 2.06 A/rad at P = 4 (and 37.2 N*m/rad at P = 32, arm_v2.xml's kp).
-# Moving, back-EMF (kt * qvel / R) lowers the current; the integral term of
-# ServoTorque absorbs that.
+# Moving, back-EMF (kt * qvel / R) lowers the current; ServoTorque, being
+# feedforward only, does not correct for that.
 BAM = json.loads((ROOT / "huarm/actuators/feetech_sts3215_12V_m6.json").read_text())
 BAM_VIN = 12.0
 BAM_ERROR_GAIN = 0.166  # bam.feetech.actuator.STS3215Actuator's error_gain
@@ -155,19 +161,52 @@ def read_p_coef(ph, sid: int) -> int:
     return p
 
 
+def motor_current(i_supply: float, duty: float, vin: float) -> float:
+    """Motor (winding) current magnitude (A) from the supply-side reading.
+
+    The current register measures what the servo draws from its supply. The
+    H-bridge chops the supply at |duty|, so by power balance (driver losses
+    ignored) V * I_supply = |duty| * V * I_motor, i.e.
+
+        I_motor = I_supply / |duty|.
+
+    The BAM model's kt is motor-side,
+    so the raw register under-reads by |duty|: quadratically at stall
+    (duty = I_motor * R / V, so I_supply = I_motor^2 * R / V -- 1 A of motor
+    current reads ~0.35 A, 0.3 A reads ~0.03 A). Below MIN_DUTY_FOR_DIVIDE
+    the division is mostly quantization, so the BAM stall model
+    I = vin * |duty| / R is used instead (it ignores back-EMF, which at such
+    low duty only matters while moving)."""
+    d = abs(duty)
+    if d >= MIN_DUTY_FOR_DIVIDE:
+        return i_supply / d
+    return vin * d / BAM["R"]
+
+
 def read_pos_current(ph, sid: int) -> tuple[int, float]:
-    """Present position (ticks) and current magnitude (A), in one read of
-    registers 56..70. Only the current's magnitude is used; ServoTorque takes
-    its direction from the position error (see ServoTorque.step)."""
+    """Present position (ticks) and *motor* current magnitude (A), in one
+    read of registers 56..70: supply current (69), duty (60) and supply
+    voltage (62), converted by `motor_current`. Only the magnitude is
+    returned; ServoTorque takes its direction from the position error (see
+    ServoTorque.step)."""
+    pos, i_supply, duty, vin = read_pos_current_raw(ph, sid)
+    return pos, motor_current(i_supply, duty, vin)
+
+
+def read_pos_current_raw(ph, sid: int) -> tuple[int, float, float, float]:
+    """Present position (ticks), supply current magnitude (A), signed PWM
+    duty (-1..1) and supply voltage (V), in one read of registers 56..70."""
     n = SMS_STS_PRESENT_CURRENT + 2 - SMS_STS_PRESENT_POSITION
     data, res, _ = ph.readTxRx(sid, SMS_STS_PRESENT_POSITION, n)
     if res != COMM_SUCCESS:
         raise RuntimeError(f"read failed on servo {sid}")
-    word = lambda addr: ph.scs_makeword(data[addr - SMS_STS_PRESENT_POSITION],
-                                        data[addr - SMS_STS_PRESENT_POSITION + 1])
+    byte = lambda addr: data[addr - SMS_STS_PRESENT_POSITION]
+    word = lambda addr: ph.scs_makeword(byte(addr), byte(addr + 1))
     pos = ph.scs_tohost(word(SMS_STS_PRESENT_POSITION), 15)
-    cur = abs(ph.scs_tohost(word(SMS_STS_PRESENT_CURRENT), 15)) * AMP_PER_CURRENT_UNIT
-    return pos, cur
+    i_supply = abs(ph.scs_tohost(word(SMS_STS_PRESENT_CURRENT), 15)) * AMP_PER_CURRENT_UNIT
+    duty = ph.scs_tohost(word(SMS_STS_PRESENT_LOAD), 10) / 1000
+    vin = byte(SMS_STS_PRESENT_VOLTAGE) / 10
+    return pos, i_supply, duty, vin
 
 
 def set_torque_enable(ph, sid: int, on: bool):
@@ -182,59 +221,55 @@ class ServoTorque:
     In position mode the servo drives a current that grows with its position
     error, so a goal placed an offset e beyond the present angle q makes it
     push with a corresponding torque -- against an obstacle, or, unopposed,
-    moving the joint while q_des = q + e stays ahead of it. Each step:
+    moving the joint while q_des = q + e stays ahead of it. Each step
+    (feedforward only, no current feedback):
 
         I_des  = clip(tau_des, +-max_tau) / KT
-        I_meas = |present current| * sign(goal - present)
-        integ += ki * (I_des - I_meas) * dt
-        e      = clip(I_des / stiffness + integ, +-max_err)   (integ anti-windup)
+        e      = clip(I_des / stiffness, +-max_err)
         q_des  = clip(q + e, q_lo, q_hi)
 
-    The current register's own sign bit is not relied on: in position mode the
-    servo pushes toward its goal, so that is the current's direction (and
-    inside the servo's deadband the current is ~0 anyway). tau_des = 0 makes
-    I_des = 0, so the loop drives e to whatever keeps the current at zero --
-    a back-drivable joint (for servo 3, the hardware stand-in for the sim's
-    passive frog hinge). `stiffness` (A/rad) is the BAM model's current per
-    rad of error at the servo's P (see sts3215_stiffness); it is only the
-    feedforward, and the integral term corrects what it gets wrong (friction,
-    back-EMF, model error). Positive tau is positive MJCF angle, which relies
-    on the joint's `sign`.
+    The servo's current register is too coarse (6.5 mA/unit of *supply*
+    current, i.e. 6.5 mA / |duty| of motor current, and ~0 at small duty) to
+    close a current loop on, so it is only recorded: i_meas =
+    |motor current| * sign(goal - present), the current's direction being
+    the way the servo pushes in position mode. tau_des = 0 gives e = 0, a goal
+    at the present angle -- a back-drivable joint (for servo 3, the hardware
+    stand-in for the sim's passive frog hinge). `stiffness` (A/rad) is the
+    BAM model's current per rad of error at the servo's P (see
+    sts3215_stiffness); friction, back-EMF and model error are not corrected.
+    Positive tau is positive MJCF angle, which relies on the joint's `sign`.
 
     Send the returned goal at max speed/acceleration (0, 0): the goal is a
     force setpoint here, and the servo's speed profile would only add lag."""
 
-    def __init__(self, joint: Joint, kt, stiffness, ki, max_tau, max_err, q_lo, q_hi):
+    def __init__(self, joint: Joint, kt, stiffness, max_tau, max_err, q_lo, q_hi):
         self.joint = joint
-        self.kt, self.stiffness, self.ki = kt, stiffness, ki
+        self.kt, self.stiffness = kt, stiffness
         self.max_tau, self.max_err, self.q_lo, self.q_hi = max_tau, max_err, q_lo, q_hi
         self.reset()
 
     @classmethod
     def from_model(cls, joint: Joint, p_coef: int, max_tau, max_err, q_lo, q_hi,
-                   kt=STS3215_KT, stiffness=None, ti=0.2):
-        """Gains from the BAM model at firmware P = p_coef; ti is the
-        integral time constant (s), ki = 1 / (stiffness * ti)."""
+                   kt=STS3215_KT, stiffness=None):
+        """Stiffness from the BAM model at firmware P = p_coef."""
         stiffness = stiffness or sts3215_stiffness(p_coef)
-        return cls(joint, kt, stiffness, 1.0 / (stiffness * ti), max_tau, max_err, q_lo, q_hi)
+        return cls(joint, kt, stiffness, max_tau, max_err, q_lo, q_hi)
 
     def reset(self):
-        self.integ = 0.0
         self.goal = None  # last goal sent (ticks); None = no goal from this loop yet
         self.tau_des = self.i_des = self.i_meas = self.q = 0.0
         self.at_limit = False  # q_des was clipped to [q_lo, q_hi]: holding position there, not torque
 
-    def step(self, tau_des: float, ticks: int, i_abs: float, dt: float) -> int:
+    def step(self, tau_des: float, ticks: int, i_abs: float) -> int:
+        """Next goal (ticks). i_abs, the present |motor current| (A, from
+        read_pos_current), is only recorded in i_meas."""
         j = self.joint
         self.q = ticks_to_rad(j, ticks)
         self.tau_des = float(np.clip(tau_des, -self.max_tau, self.max_tau))
         self.i_des = self.tau_des / self.kt
         push = 0.0 if self.goal is None else float(np.sign(j.sign * (self.goal - ticks)))
         self.i_meas = push * i_abs
-        ff = self.i_des / self.stiffness
-        self.integ += self.ki * (self.i_des - self.i_meas) * dt
-        e = float(np.clip(ff + self.integ, -self.max_err, self.max_err))
-        self.integ = e - ff
+        e = float(np.clip(self.i_des / self.stiffness, -self.max_err, self.max_err))
         q_des = float(np.clip(self.q + e, self.q_lo, self.q_hi))
         # At the limit the servo holds q_lo/q_hi instead of pushing: an
         # unopposed joint under constant torque runs out to it and the torque
