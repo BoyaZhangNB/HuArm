@@ -7,7 +7,7 @@ algo: sac
 seed: 67
 
 env:
-  xml_path: huarm/arm.xml
+  xml_path: huarm/arm_v3.xml
   num_envs: 1
   episode_length: 512
   n_frames: 20  # control freq = 0.002 * n_frames -> 25Hz at 20
@@ -17,7 +17,7 @@ env:
   #   dr_config: {bow_mass_range: [0.5, 1.5]}
   #   obs_noise_scale: 0.0                   # no observation noise
   #   obs_noise: {current: [{kind: white, scale: 0.02}]}
-  max_ctrl_delta: 0.025
+  max_ctrl_delta: 0.05
 
 agent:
   actor_lr: 3.0e-4
@@ -39,5 +39,5 @@ train:
   eval_interval: 20
   eval_episodes: 16
   live_plot: false
-  metrics_path: metrics_sac_vel_ctrl_traj_pos.png
-  checkpoint_path: checkpoints/sac_model_vel_ctrl_traj_pos
+  metrics_path: metrics_v3.png
+  checkpoint_path: checkpoints/model_v3

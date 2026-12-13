@@ -76,7 +76,7 @@ each sweep is worked out from how the sweep compares with the XML joint range:
 | 4     | `joint5` | 800–2796                     | 175.5° | -10..112°    | -10° stop → 2682 | -10..165.5°      |
 | 5     | `joint3` | 521–3066                     | 223.8° | ±110°        | mid-sweep → 1794     | ±111.9°          |
 | 6     | `joint4` | 318–3742                     | 301.0° | ±150°        | mid-sweep → 2030     | ±150.5°          |
-| 3     | `bow_frog_hinge` | 1998 only (not swept) | —     | ±90°         | 1998 (provisional)   | ±`--frog-range` (teleop 90°, inference 30°) |
+| 3     | `bow_frog_hinge` | 1998 only (not swept) | —     | ±120° (arm_v3) | 1998 (provisional)   | ±`--frog-range` (teleop 120°, inference 30°) |
 
 All five arm servos turn opposite to the MJCF joint axes (`sign = -1`,
 verified with `--monitor`): increasing ticks means decreasing joint angle. For
@@ -118,8 +118,8 @@ an optional `anchor`, and the zero point is calculated from those.
   keeps the XML's conservative 112° for every pose.
 - **Servo 3 was not swept.** Teleop treats tick 1998 as frog angle 0 (unverified) with
   `sign = +1` (checked on the bench) and keeps its goals within `--frog-range`
-  (±90° by default in teleop, matching the sim hinge; ±30° in inference). Make
-  sure the frog can physically reach ±90° from tick 1998 without hitting
+  (±120° by default in teleop, matching arm_v3's sim hinge; ±30° in inference). Make
+  sure the frog can physically reach ±120° from tick 1998 without hitting
   anything, or pass a smaller `--frog-range`. `--hold-frog` holds it at 1998 and ignores `torque`.
 
 ## Scripts

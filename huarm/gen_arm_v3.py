@@ -51,7 +51,7 @@ BAM = json.load(open(f'{ROOT}/actuators/feetech_sts3215_12V_m6.json'))
 SERVO_VIN, BAM_ERROR_GAIN, SERVO_STALL_NM = 12.0, 0.166, 2.94   # as gen_arm_v2.py
 FROG_KP_NM = BAM_ERROR_GAIN * BAM['error_gain_ratio'] * FROG_KP * SERVO_VIN * BAM['kt'] / BAM['R']
 SERVO_KV = BAM['kt'] ** 2 / BAM['R']   # back-EMF, independent of P
-FROG_RANGE = 1.57                      # = the hinge range, the hardware's --frog-range 90 deg
+FROG_RANGE = 2.0944                    # 120 deg: the hinge range and goal range, = the hardware's --frog-range
 
 src = open(f'{ROOT}/arm_v2.xml').read()
 FROG_JOINT = ('<joint name="bow_frog_hinge"\n' + ' ' * 44 + 'type="hinge"\n' + ' ' * 44 +
@@ -61,6 +61,13 @@ src = src.replace(FROG_JOINT, FROG_JOINT.replace(
     'damping="0.05"\n',
     f'damping="{BAM["friction_viscous"]:.4g}"\n' + ' ' * 44 +
     f'frictionloss="{BAM["friction_base"]:.4g}"\n' + ' ' * 44 + f'armature="{BAM["armature"]:.4g}"\n'))
+# v3's frog hinge (clamp only, the bow rides on springs) can swing +-120 deg,
+# past arm_v2's +-90.
+FROG_LIMIT = 'limited="true"\n' + ' ' * 44 + 'range="-1.57 1.57"/>'
+frog_at = src.index('<joint name="bow_frog_hinge"')
+assert src.index(FROG_LIMIT, frog_at) < src.index('/>', frog_at) + 2, 'bow_frog_hinge range in arm_v2.xml no longer looks as expected'
+src = (src[:frog_at] + src[frog_at:].replace(
+    FROG_LIMIT, f'limited="true"\n' + ' ' * 44 + f'range="-{FROG_RANGE} {FROG_RANGE}"/>', 1))
 
 FROG_MOTOR = src[src.index('        <!-- Direct torque motor on bow_frog_hinge'):
                  src.index('    </actuator>')]

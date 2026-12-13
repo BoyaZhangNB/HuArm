@@ -303,8 +303,8 @@ class BowMapping:
     """Turns `ErhuEnv`'s measured bow state into the waveguide's controls.
 
     The defaults are keyed to `ErhuEnv`'s own scales: `force_ref` is its
-    `traj_p_max` (3 N) and `speed_ref` is a little over its `traj_v_limit`
-    (0.1 m/s), so a policy or operator tracking the scripted reference stroke
+    `traj_p_max` (3 N) and `speed_ref` is a little under its `traj_v_limit`
+    (0.15 m/s), so a policy or operator tracking the scripted reference stroke
     sweeps most of the expressive range.
 
     Two of the ranges are deliberately narrow:

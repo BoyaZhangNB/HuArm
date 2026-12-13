@@ -73,15 +73,15 @@ Schelleng's upper bow-force limit, which grows with bow speed:
 
 | Param (`ErhuEnv` kwarg) | Default | Source |
 |---|---|---|
-| `audio_force_floor` (F_floor) | 1.0 N | Breakdown force for slow strokes (speed <= 0.04 m/s) |
+| `audio_force_floor` (F_floor) | 2.0 N | Breakdown force for slow strokes (speed <= 0.08 m/s) |
 | `audio_force_per_speed` (k) | 25 N/(m/s) | `synthesis.BowMapping`'s `force_ref / speed_ref` = 3 N / 0.12 m/s: breakdown hits the synth's pressure ceiling at full bow speed. With its lower Schelleng slope (`min_force_per_speed` = 12) the playable window is F_max/F_min ≈ 2.1 |
 | `audio_width` (w) | 0.25 N | 10-90 % transition over ≈ 1.1 N around F_b |
 
-So F_b is 1 N at rest, 2.5 N at `traj_v_limit` (0.1 m/s) and 3 N at 0.12 m/s;
-`s` ≈ 0.02 at reset. The true `s` is logged as `metrics["audio_quality"]`;
+So F_b is 2 N at rest and up to 0.08 m/s, 3 N at 0.12 m/s and 3.75 N at
+`traj_v_limit` (0.15 m/s); `s` ≈ 0.0003 at reset. The true `s` is logged as `metrics["audio_quality"]`;
 the observed value goes through a per-episode randomized classifier
 calibration (see Domain Randomization). Note the
-scripted reference samples pressure (up to 1.5 N) independently of velocity,
+scripted reference samples pressure (up to `traj_p_max` = 3 N) independently of velocity,
 so a slow, heavy reference stroke is itself "bad" by this measure.
 
 Observation noise is added to the measurement blocks -- `qpos`, `qvel`

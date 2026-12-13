@@ -152,7 +152,7 @@ class ErhuEnv(MjxEnv):
         max_ctrl_delta: float = 0.05, # rad, max per-step change in each arm servo target -- 1.25 rad/s at 25Hz.
         episode_time_limit: float = 100.0,
         f_max: float = 10.0,
-        f_safe: float = 3.0,
+        f_safe: float = 4.0,
         clip_penetration_limit: float = 0.01,
         forbidden_margin: float = 0.1,
         contact_duration_scale: float = 20.0, # 20 steps (0.8s) give you reward of 0.76, 40 steps give you reward of 0.96, 60 steps give you reward of 0.99.
@@ -161,9 +161,9 @@ class ErhuEnv(MjxEnv):
         contact_steps_decay: float = 5.0, # steps of `contact_steps` lost per non-contact step, instead of an instant reset to 0.
         velocity_kernel_scale: float = 100.0, # corresopnd to accpetable error of 0.01 [m/s].
         pressure_kernel_scale: float = 10.0, # corresopnd to accpetable error of 0.1 [N].
-        traj_v_limit: float = 0.1, # m/s, symmetric cap on the scripted reference velocity -- see utils_traj.
+        traj_v_limit: float = 0.15, # m/s, symmetric cap on the scripted reference velocity -- see utils_traj.
         traj_p_min: float = 0.1, # N, lower bound used only when sampling a profile's interior control points.
-        traj_p_max: float = 1.5, # N, cap on the scripted reference pressure (kept under f_safe).
+        traj_p_max: float = 3.0, # N, cap on the scripted reference pressure (1 N under f_safe at the defaults; synthesis.BowMapping's force_ref).
         traj_accel_min: float = 0.005, # (m/s)^2, lower bound on the sampled velocity-profile curvature target `a_bar`.
         traj_accel_max: float = 0.05, # (m/s)^2, upper bound on `a_bar` -- see utils_traj._fit_quartic.
         traj_margin: float = 0.02, # normalized bow-position margin that triggers sampling a new reference segment.
@@ -186,7 +186,7 @@ class ErhuEnv(MjxEnv):
         bam_params: str = None, # bam m6 params JSON; default huarm/actuators/feetech_sts3215_12V_m6.json.
         observe_poses: bool = False, # include the erhu/bow pose blocks in the observation -- see `_get_obs`.
         observe_audio_quality: bool = True, # include the bad-stroke probability -- see `_audio_quality`.
-        audio_force_floor: float = 1.0, # N, breakdown force at slow bow speeds (F_floor).
+        audio_force_floor: float = 2.0, # N, breakdown force at slow bow speeds (F_floor).
         audio_force_per_speed: float = 25.0, # N per m/s, slope of the breakdown force with bow speed (k).
         audio_width: float = 0.25, # N, sigmoid width of the bad-stroke transition (w).
         **kwargs,

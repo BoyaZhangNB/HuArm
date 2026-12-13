@@ -324,9 +324,9 @@ def main():
                         "and servo 3's P register")
     p.add_argument("--frog-max-err", type=float, default=20.0,
                    help="max goal offset from the present frog angle, deg (bounds the torque the servo can be asked for)")
-    p.add_argument("--frog-range", type=float, default=90.0,
+    p.add_argument("--frog-range", type=float, default=120.0,
                    help="frog goals are kept within +- this of tick 1998 (neutral), deg; "
-                        "default matches the sim hinge's +-90 deg")
+                        "default matches arm_v3's frog hinge, +-120 deg")
     p.add_argument("--demo-dir", default=str(ROOT / "demonstrations/hardware"))
     p.add_argument("--home", action="store_true", help="move to the all-zero (straight) pose before teleop")
     p.add_argument("--monitor", action="store_true",
