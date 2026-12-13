@@ -185,6 +185,10 @@ class ErhuEnv(MjxEnv):
         servo_model: str = "auto", # "bam" | "linear" | "auto" -- see the class docstring.
         bam_params: str = None, # bam m6 params JSON; default huarm/actuators/feetech_sts3215_12V_m6.json.
         observe_poses: bool = False, # include the erhu/bow pose blocks in the observation -- see `_get_obs`.
+        observe_audio_quality: bool = True, # include the bad-stroke probability -- see `_audio_quality`.
+        audio_force_floor: float = 1.0, # N, breakdown force at slow bow speeds (F_floor).
+        audio_force_per_speed: float = 25.0, # N per m/s, slope of the breakdown force with bow speed (k).
+        audio_width: float = 0.25, # N, sigmoid width of the bad-stroke transition (w).
         **kwargs,
     ):
         super().__init__(xml_path=xml_path, n_frames=n_frames, **kwargs)
@@ -242,6 +246,10 @@ class ErhuEnv(MjxEnv):
         self.traj_period_range = (traj_period_min, traj_period_max)
         self.max_frog_torque_delta = max_frog_torque_delta
         self.observe_poses = observe_poses
+        self.observe_audio_quality = observe_audio_quality
+        self.audio_force_floor = audio_force_floor
+        self.audio_force_per_speed = audio_force_per_speed
+        self.audio_width = audio_width
 
         self.reward_weights = dict(
             velocity=1.0,
@@ -376,6 +384,7 @@ class ErhuEnv(MjxEnv):
             "desired_pressure": 1,
             "forbidden_dist": 1,
             "frog_torque": 1,
+            **({"audio_quality": 1} if observe_audio_quality else {}),
             "action_history": n_stack * self.action_size,
         }
 
@@ -554,9 +563,42 @@ class ErhuEnv(MjxEnv):
         ])
         return jp.sum(jp.where(is_pair, jp.maximum(fn, 0.0), 0.0))
 
+    def _audio_quality_logit(self, force: jax.Array, vel: jax.Array) -> jax.Array:
+        """Logit of `_audio_quality`, (F - F_b(v)) / w."""
+        f_b = jp.maximum(self.audio_force_floor, self.audio_force_per_speed * jp.abs(vel))
+        return (force - f_b) / self.audio_width
+
+    def _audio_quality(self, force: jax.Array, vel: jax.Array,
+                       calib: Dict[str, jax.Array] = None) -> jax.Array:
+        """Probability that the stroke sounds bad from too much bow pressure.
+
+        Schelleng's upper bow-force limit grows with bow speed: above it the
+        string can't release from the hair each cycle and the tone breaks
+        into a raucous crunch. Modelled as a breakdown force
+            F_b(v) = max(F_floor, k * |v|)
+        and a soft threshold s = sigmoid((F - F_b) / w). The defaults come
+        from synthesis.py's acoustic model: k = force_ref / speed_ref
+        (3 N / 0.12 m/s) puts F_b at the synth's pressure ceiling at full
+        bow speed. On hardware a sound classifier supplies this signal.
+
+        `force` and `vel` are the low-pass filtered bow_a_force_ema /
+        bow_vel_ema (N, m/s), so both up- and down-bows count the same.
+
+        `calib` (`info["audio_calib"]`, see `utils_dr.sample_audio_calib`)
+        models the classifier's miscalibration: sigmoid(a * logit + b). The
+        observation uses it; the logged metric is the true value (calib=None).
+        """
+        logit = self._audio_quality_logit(force, vel)
+        if calib is not None:
+            logit = calib["gain"] * logit + calib["bias"]
+        return jax.nn.sigmoid(logit)
+
     # ------------------------------------------------------------------
     def reset(self, rng: jax.Array) -> State:
         rng, env_rng, traj_rng, noise_rng = jax.random.split(rng, 4)
+        # `rng` is otherwise unused below; drawn from it rather than adding a
+        # fifth split, so the existing streams keep their draws.
+        audio_rng = rng
 
         dr_params, drift, data = utils_dr.domain_randomize(
             self.mjx_model, self.mjx_data, env_rng, self._erhu_pose_pool,
@@ -570,6 +612,9 @@ class ErhuEnv(MjxEnv):
             # Where the erhu drifts to over this episode, and how fast --
             # applied to the model every step, see `effective_model`.
             "erhu_drift": drift,
+            # This episode's audio-classifier calibration (a, b) -- see
+            # `_audio_quality`.
+            "audio_calib": utils_dr.sample_audio_calib(audio_rng, self.dr_config),
             "action_history": jp.zeros((self.n_stack, self.action_size)),
             # Commanded bow_frog_hinge torque (N*m) -- see the class docstring.
             "frog_tau": jp.asarray(0.0),
@@ -603,6 +648,7 @@ class ErhuEnv(MjxEnv):
             "bow_vel_ema": jp.asarray(0.0, dtype=jp.float32),
             "velocity_error": jp.asarray(0.0, dtype=jp.float32),
             "pressure_error": jp.asarray(0.0, dtype=jp.float32),
+            "audio_quality": jp.asarray(0.0, dtype=jp.float32),
             "contact": jp.asarray(0.0, dtype=jp.float32),
             "reward_terms": {name: jp.asarray(0.0, dtype=jp.float32) for name in self.reward_weights},
         }
@@ -648,6 +694,12 @@ class ErhuEnv(MjxEnv):
             # it's a commanded state the controller knows, like
             # action_history.
             jp.reshape(info["frog_tau"], (1,)),
+            # Bad-stroke probability -- see `_audio_quality`. Through this
+            # episode's randomized classifier calibration, no per-step noise;
+            # on hardware it comes from the sound classifier.
+            *([jp.reshape(self._audio_quality(info["bow_a_force_ema"], info["bow_vel_ema"],
+                                              info["audio_calib"]), (1,))]
+              if self.observe_audio_quality else []),
             info["action_history"].reshape(-1),
         ])
         # Sensor noise, covering the measurement blocks above (everything up
@@ -894,6 +946,7 @@ class ErhuEnv(MjxEnv):
             "bow_vel_ema": k["bow_vel_ema"],
             "velocity_error": k["lateral_vel"] - k["desired_velocity"],
             "pressure_error": k["bow_a_force_ema"] - k["desired_pressure"],
+            "audio_quality": self._audio_quality(k["bow_a_force_ema"], k["bow_vel_ema"]).astype(jp.float32),
             "contact": k["touching"].astype(jp.float32),
             "reward_terms": terms,
         }

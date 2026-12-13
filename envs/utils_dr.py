@@ -23,6 +23,10 @@ Randomized every `reset()` (see `domain_randomize`):
     string friction     the bow-hair/string pairs' sliding friction (and the
                         string geoms', for consistency), on an extra factor
                         of its own -- the parameter the bowing task hangs on.
+    audio classifier    calibration of the observed bad-stroke probability,
+                        s_obs = sigmoid(a * logit + b) -- see
+                        `sample_audio_calib`. Sampled separately from
+                        `domain_randomize`, since it isn't a model field.
 
 The bow's own position/trajectory is randomized elsewhere: its start pose
 comes from the (jittered, verified-threaded) pool entry drawn here, and the
@@ -92,6 +96,13 @@ class DomainRandConfig:
     erhu_drift_bottom_radius: float = 0.01                 # m
     erhu_drift_top_radius: float = 0.05                    # m
     erhu_drift_time_range: Tuple[float, float] = (8.0, 40.0)  # s to reach the target
+
+    # Audio classifier miscalibration -- see `sample_audio_calib`. Unlike the
+    # ranges above these are not multiplicative on a model value: `a` scales
+    # the bad-stroke logit (over/under-confident classifier), `b` is added to
+    # it (biased towards calling strokes bad/good).
+    audio_logit_gain_range: Tuple[float, float] = (0.7, 1.3)   # a
+    audio_logit_bias_range: Tuple[float, float] = (-0.4, 0.4)  # b
 
     @classmethod
     def from_dict(cls, overrides: Mapping[str, Any] = None) -> "DomainRandConfig":
@@ -323,6 +334,23 @@ def sample_erhu_drift(rng: jax.Array, cfg: DomainRandConfig) -> Dict[str, jax.Ar
         "offset": offset,
         "rot": rot,
         "duration": _factor(time_rng, (), cfg.erhu_drift_time_range),
+    }
+
+
+def sample_audio_calib(rng: jax.Array, cfg: DomainRandConfig) -> Dict[str, jax.Array]:
+    """One episode's audio-classifier calibration `{"gain": a, "bias": b}`.
+
+    The observed bad-stroke probability is `sigmoid(a * logit + b)`, where
+    `logit` is the true one (`ErhuEnv._audio_quality_logit`): a real sound
+    classifier is never perfectly calibrated, and the policy shouldn't learn
+    to rely on the sim's exact threshold. Identity (a=1, b=0) when
+    `cfg.enabled` is False, with the same pytree structure."""
+    if not cfg.enabled:
+        return {"gain": jnp.asarray(1.0), "bias": jnp.asarray(0.0)}
+    gain_rng, bias_rng = jax.random.split(rng)
+    return {
+        "gain": _factor(gain_rng, (), cfg.audio_logit_gain_range),
+        "bias": _factor(bias_rng, (), cfg.audio_logit_bias_range),
     }
 
 
