@@ -1,6 +1,6 @@
 """utils_traj_simple.py
 
-Minimal alternative to `utils_traj`'s quartic-fit reference generator for
+Minimal alternative to `utils_traj`'s parabolic reference generator for
 `erhu_env.desired_velocity_and_pressure`: a sine-wave velocity command as a
 function of *time* (not bow position) plus a constant pressure, with the
 sine's period and the pressure level each drawn once per episode from a

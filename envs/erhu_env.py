@@ -23,7 +23,7 @@ def _get_contact(data: mjx.Data):
 
 # ---------------------------------------------------------------------------
 # Thin switchboard over the two interchangeable scripted-reference backends,
-# `utils_traj` (quartic profile over bow *position*) and `utils_traj_simple`
+# `utils_traj` (parabolic profile over bow *position*) and `utils_traj_simple`
 # (sine wave over *time*) -- see their module docstrings. Each wrapper below
 # takes the union of both backends' arguments and forwards to whichever one
 # is active; swapping backends is just commenting/uncommenting the one
@@ -32,10 +32,10 @@ def _get_contact(data: mjx.Data):
 
 def init_traj_info(
     rng: jax.Array, x0: jax.Array, v_limit: float, p_min: float, p_max: float,
-    accel_range: Tuple[float, float], period_range: Tuple[float, float],
+    period_range: Tuple[float, float],
 ) -> Dict[str, jax.Array]:
     # return utils_traj_simple.init_traj_info(rng, p_min, p_max, period_range)
-    return utils_traj.init_traj_info(rng, x0, v_limit, p_min, p_max, accel_range)
+    return utils_traj.init_traj_info(rng, x0, v_limit, p_min, p_max)
 
 
 def query_traj(
@@ -48,10 +48,10 @@ def query_traj(
 
 def maybe_resample_traj(
     info: Dict[str, Any], x: jax.Array, v_limit: float, p_min: float, p_max: float,
-    accel_range: Tuple[float, float], margin: float,
+    margin: float,
 ) -> Dict[str, Any]:
     # return info
-    return utils_traj.maybe_resample(info, x, v_limit, p_min, p_max, accel_range, margin=margin)
+    return utils_traj.maybe_resample(info, x, v_limit, p_min, p_max, margin=margin)
 
 
 def desired_velocity_and_pressure(
@@ -164,8 +164,6 @@ class ErhuEnv(MjxEnv):
         traj_v_limit: float = 0.15, # m/s, symmetric cap on the scripted reference velocity -- see utils_traj.
         traj_p_min: float = 0.1, # N, lower bound used only when sampling a profile's interior control points.
         traj_p_max: float = 3.0, # N, cap on the scripted reference pressure (1 N under f_safe at the defaults; synthesis.BowMapping's force_ref).
-        traj_accel_min: float = 0.005, # (m/s)^2, lower bound on the sampled velocity-profile curvature target `a_bar`.
-        traj_accel_max: float = 0.05, # (m/s)^2, upper bound on `a_bar` -- see utils_traj._fit_quartic.
         traj_margin: float = 0.02, # normalized bow-position margin that triggers sampling a new reference segment.
         traj_period_min: float = 4.0, # s, lower bound on the sampled sine-wave period -- see utils_traj_simple.
         traj_period_max: float = 6.0, # s, upper bound on the sampled sine-wave period.
@@ -241,7 +239,6 @@ class ErhuEnv(MjxEnv):
         self.traj_v_limit = traj_v_limit
         self.traj_p_min = traj_p_min
         self.traj_p_max = traj_p_max
-        self.traj_accel_range = (traj_accel_min, traj_accel_max)
         self.traj_margin = traj_margin
         self.traj_period_range = (traj_period_min, traj_period_max)
         self.max_frog_torque_delta = max_frog_torque_delta
@@ -259,6 +256,7 @@ class ErhuEnv(MjxEnv):
             bow_flat=0.2,
             bow_touch=0.2,
             contact_penalty=1.0,
+            sound=1.0,
             forbidden=1.0,
             termination=1.0,
             survival=1.0,
@@ -627,8 +625,7 @@ class ErhuEnv(MjxEnv):
             # which backend is active.
             **init_traj_info(
                 traj_rng, self._bow_stroke_position(data), self.traj_v_limit,
-                self.traj_p_min, self.traj_p_max, self.traj_accel_range,
-                self.traj_period_range,
+                self.traj_p_min, self.traj_p_max, self.traj_period_range,
             ),
             # This step's observation noise, plus the rng and pink-noise
             # state behind it -- see `utils_noise` and `_get_obs`.
@@ -820,6 +817,14 @@ class ErhuEnv(MjxEnv):
         safety threshold `f_safe`."""
         return jp.maximum(-1, -jp.square(jp.maximum(0.0, k["max_contact_force"] - self.f_safe)))
 
+    def _reward_sound(self, k: Dict[str, jax.Array]) -> jax.Array:
+        """Penalize a bad-sounding (over-pressed) stroke: -s, with s the
+        *true* bad-stroke probability (`_audio_quality` without the
+        per-episode classifier miscalibration the observation carries), so
+        tracking a reference that asks for too much pressure for its speed
+        still costs."""
+        return -self._audio_quality(k["bow_a_force_ema"], k["bow_vel_ema"])
+
     def _reward_forbidden(self, k: Dict[str, jax.Array]) -> jax.Array:
         """Penalize approaching the forbidden volume. Inert if disabled."""
         if not self.enable_forbidden_zone:
@@ -851,6 +856,7 @@ class ErhuEnv(MjxEnv):
             "bow_flat": self._reward_bow_flat(data, k),
             "bow_touch": self._reward_bow_touch_box(data, k),
             "contact_penalty": self._reward_contact_penalty(k),
+            "sound": self._reward_sound(k),
             "forbidden": self._reward_forbidden(k),
             "termination": self._reward_termination(terminated),
             "survival": self._reward_survival(terminated),
@@ -934,7 +940,7 @@ class ErhuEnv(MjxEnv):
         info = maybe_resample_traj(
             info, k["bow_x"],
             self.traj_v_limit, self.traj_p_min, self.traj_p_max,
-            self.traj_accel_range, margin=self.traj_margin,
+            margin=self.traj_margin,
         )
 
         metrics = {

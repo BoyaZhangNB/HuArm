@@ -35,7 +35,7 @@ object per UDP datagram:
 direction along the erhu's own left/right axis, see
 `ErhuEnv._lateral_axis_local`); `pressure` is the desired bow-hair/A-string
 contact force in N. During training both come from `envs.utils_traj`'s
-scripted quartic reference stroke, baked into two fixed slots of the
+scripted parabolic reference stroke, baked into two fixed slots of the
 observation vector -- the policy only ever sees those two numbers, so
 overwriting the slots with what the operator most recently sent (see
 teleop.py's `patch_desired_velocity_pressure`, reused here) is enough to
