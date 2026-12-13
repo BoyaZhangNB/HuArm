@@ -768,6 +768,14 @@ def arm_joint_indices(mj_model, arm_joint_names=ARM_JOINT_NAMES):
     return qpos_idxs, (servo_aids, servo_qpos_idxs), act_idxs, other_aids
 
 
+def torque_servo_goal(q, tau, kp, max_err, lo, hi):
+    """Position goal that makes a P-controlled position servo push with torque
+    `tau`: placed `tau / kp` ahead of its present angle `q` (offset capped at
+    +-max_err), and kept inside [lo, hi]. The sim's copy of
+    hardware/sts_servo.py's ServoTorque.step -- see ErhuEnv's docstring."""
+    return jnp.clip(q + jnp.clip(tau / kp, -max_err, max_err), lo, hi)
+
+
 def set_joint_ctrl_jax(mjx_data, servo_idxs, act_idxs=None, other_aids=None):
     """
     JAX/MJX counterpart of set_joint_ctrl: sets the position servos' targets

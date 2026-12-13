@@ -67,7 +67,7 @@ def main(xml_path):
         viewer.sync()
         print("Teleoperation loop running. Press ESC in viewer to exit.")
         print("Drag the actuator sliders in the viewer's Control panel to command joint angles")
-        print("(the last slider, bow_frog_motor, is a frog hinge torque target in N*m).")
+        print("(the last slider is a frog hinge torque target in N*m; on arm_v3 it then shows the servo's goal angle).")
         start = time.time()
         try:
             while viewer.is_running():
@@ -105,7 +105,12 @@ def main(xml_path):
                 # moved off what the env last wrote.
                 moved = slider_ctrl != last_ctrl
                 ctrl_target[moved] = slider_ctrl[moved]
-                action = np.clip((ctrl_target - last_ctrl) / delta_scale, -1.0, 1.0).astype(np.float32)
+                # The frog's action is a delta on the commanded torque, which
+                # the env keeps in info["frog_tau"]: on arm_v3 the frog's ctrl
+                # is the servo's goal angle, not the torque.
+                current = last_ctrl.copy()
+                current[env._frog_aid] = float(state.info["frog_tau"])
+                action = np.clip((ctrl_target - current) / delta_scale, -1.0, 1.0).astype(np.float32)
 
                 state = _step(state, jp.asarray(action))
 

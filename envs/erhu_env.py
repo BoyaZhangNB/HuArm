@@ -2,11 +2,12 @@ import jax
 import jax.numpy as jp
 
 import mujoco
+import numpy as np
 from mujoco import mjx
 from mujoco.mjx._src import support as mjx_support
 from .mjx_env import MjxEnv, State
 from .utils_envs import (
-    arm_joint_indices, build_erhu_pose_pool, joint_to_actuator_id, mat_to_quat,
+    ARM_JOINT_NAMES, _is_position_servo, arm_joint_indices, torque_servo_goal, build_erhu_pose_pool, joint_to_actuator_id, mat_to_quat,
     quat_conj, quat_mul,
 )
 from . import utils_bam, utils_dr, utils_noise, utils_traj, utils_traj_simple
@@ -119,17 +120,27 @@ class ErhuEnv(MjxEnv):
 
     ctrl is clamped to `mjx_model.actuator_ctrlrange` each step.
 
-    action[5] drives the 6th actuator, a direct torque `<motor>` on the
-    bow_frog_hinge (see arm.xml), standing in for a motor at the bow frog.
-    Unlike the arm dims it is a normalized *delta*, not an absolute target:
-    it's added to the torque already held in `data.ctrl` (MuJoCo carries
-    ctrl from step to step, so no extra state is needed) scaled by
-    `max_frog_torque_delta` (N*m per step), and clamped to the motor's
-    ctrlrange (+-1 N*m in arm.xml, exposed as `max_frog_torque`) -- i.e. a
-    torque-rate command, the same delta scheme as action[:5].
-    Reset zeroes it, so each episode starts with a passive hinge (damping
-    only). The current torque is part of the observation (see `_get_obs`),
-    so the policy always sees the state its delta acts on.
+    action[5] commands a torque on the bow_frog_hinge. Unlike the arm dims
+    it is a normalized *delta*, not an absolute target: it's added to the
+    torque command held in `info["frog_tau"]`, scaled by
+    `max_frog_torque_delta` (N*m per step), and clamped to
+    +-`max_frog_torque` -- i.e. a torque-rate command, the same delta
+    scheme as action[:5]. Reset zeroes it, so each episode starts with zero
+    commanded torque. The command is part of the observation (see
+    `_get_obs`), so the policy always sees the state its delta acts on.
+
+    How the torque reaches the hinge depends on the frog's actuator:
+      - a torque `<motor>` (arm.xml, arm_v2.xml): ctrl is the torque itself.
+      - a position servo (arm_v3.xml: an STS3215 at P = 4, as on the
+        hardware): ctrl is a goal angle, placed ahead of the hinge's present
+        angle q so the servo's position loop pushes with that torque --
+        goal = clip(q + clip(tau / kp, +-frog_max_err), ctrlrange), with kp
+        the servo's nominal N*m/rad. That is hardware/sts_servo.py's
+        ServoTorque.step (`utils_envs.torque_servo_goal`), recomputed from
+        the present angle every *physics substep* inside `pipeline_step`
+        -- a torque loop at the sim rate, so the torque doesn't fade as
+        the hinge moves within an env step. tau = 0 puts the goal at q: a
+        back-drivable hinge.
     """
 
     def __init__(
@@ -161,6 +172,10 @@ class ErhuEnv(MjxEnv):
         max_frog_torque_delta: float = 0.02, # N*m, max per-step change in the bow_frog_hinge motor torque --
                                               # action[5]'s analogue of `max_ctrl_delta`. At the default, a full
                                               # -1 -> +1 N*m sweep takes 100 steps (4s at 25Hz).
+        max_frog_torque: float = 1.0, # N*m, cap on the frog torque command when the frog is a position
+                                      # servo (hardware --frog-max-torque); a <motor> frog uses its ctrlrange.
+        frog_max_err: float = 20.0, # deg, cap on the frog servo's goal offset from its present angle
+                                    # (hardware --frog-max-err); position-servo frog only.
         reward_weights: Dict[str, float] = None,
         dr_pool_size: int = 1024,
         dr_pool_seed: int = 0,
@@ -286,23 +301,53 @@ class ErhuEnv(MjxEnv):
         self._ctrl_lo = self.mjx_model.actuator_ctrlrange[:, 0]
         self._ctrl_hi = self.mjx_model.actuator_ctrlrange[:, 1]
 
-        # The bow-frog hinge is driven by an STS3215 used as a torque motor
-        # (see `utils_envs.frog_hinge_gravity` and hardware/teleop.py's
+        # The bow-frog hinge is driven by an STS3215 used as a torque source
+        # (see the class docstring and hardware/teleop.py's
         # servo 3). Its encoder still reads the hinge angle, so its qpos and
         # qvel are observed like every other joint's -- with the arm's joint
-        # angles they pin down where the bow is and how it's moving. These
-        # index arrays are computed once here instead of on every `_get_obs`
-        # call.
-        self._obs_qpos_idxs = jp.arange(m.nq)
-        self._obs_qvel_idxs = jp.arange(m.nv)
-        # The hinge's torque motor, driven by action[5] -- see the class
+        # angles they pin down where the bow is and how it's moving. Only the
+        # encoder-backed joints (ARM_JOINT_NAMES, actuator order) are
+        # observed: arm_v3's bow_spring_hinge (the bow's deflection on its
+        # spring behind the frog servo) has no sensor on the hardware, so it
+        # stays out. These index arrays are computed once here instead of on
+        # every `_get_obs` call.
+        obs_jids = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n) for n in ARM_JOINT_NAMES]
+        self._obs_qpos_idxs = jp.asarray([int(m.jnt_qposadr[j]) for j in obs_jids])
+        self._obs_qvel_idxs = jp.asarray([int(m.jnt_dofadr[j]) for j in obs_jids])
+        # The hinge's actuator, driven by action[5] -- see the class
         # docstring. action[i] maps onto ctrl[i], so it has to be the last
         # actuator for action[-1] to be the torque dim.
         self._frog_aid = joint_to_actuator_id(m, "bow_frog_hinge")
         assert self._frog_aid == m.nu - 1, (
-            f"bow_frog_hinge motor must be the last actuator, got id {self._frog_aid} of nu={m.nu}"
+            f"bow_frog_hinge actuator must be the last actuator, got id {self._frog_aid} of nu={m.nu}"
         )
-        self.max_frog_torque = float(m.actuator_ctrlrange[self._frog_aid, 1])
+        self._frog_is_servo = bool(_is_position_servo(m, self._frog_aid))
+        if self._frog_is_servo:
+            # Torque -> goal conversion (see the class docstring) with the
+            # servo's *nominal* kp, as the hardware converts with its nominal
+            # BAM model: utils_dr's kp randomization then acts as model error.
+            self.max_frog_torque = float(max_frog_torque)
+            self._frog_kp = float(m.actuator_gainprm[self._frog_aid, 0])
+            self._frog_max_err = float(np.radians(frog_max_err))
+            self._frog_qadr = int(m.jnt_qposadr[m.actuator_trnid[self._frog_aid, 0]])
+            # The substep torque loop (see `pipeline_step`). Under BAM it also
+            # carries the servo's command delay in a short goal history, which
+            # has to cover the longest delay domain randomization can draw.
+            pos = (list(np.asarray(self._bam_idx.aids)).index(self._frog_aid)
+                   if self.servo_model == "bam" else -1)
+            self._frog_loop = utils_bam.FrogLoop(
+                pos=pos, aid=self._frog_aid, qadr=self._frog_qadr, kp=self._frog_kp,
+                max_err=self._frog_max_err,
+                lo=float(m.actuator_ctrlrange[self._frog_aid, 0]),
+                hi=float(m.actuator_ctrlrange[self._frog_aid, 1]))
+            if self.servo_model == "bam":
+                max_delay = (float(m.actuator_dynprm[self._frog_aid, 0])
+                             * max(1.0, self.dr_config.actuator_delay_range[1]))
+                assert max_delay < (utils_bam.GOAL_HISTORY - 1) * m.opt.timestep, (
+                    f"frog command delay up to {max_delay * 1e3:.1f} ms needs a longer "
+                    f"utils_bam.GOAL_HISTORY than {utils_bam.GOAL_HISTORY} substeps")
+        else:
+            self.max_frog_torque = float(m.actuator_ctrlrange[self._frog_aid, 1])
 
         # The erhu's local left/right axis, expressed in the erhu root frame.
         self._lateral_axis_local = jp.array([1.0, 0.0, 0.0])
@@ -357,14 +402,30 @@ class ErhuEnv(MjxEnv):
         raise KeyError(f"no observation block {name!r}; have {list(self.obs_layout)}")
 
     # ------------------------------------------------------------------
-    def pipeline_step(self, data: mjx.Data, action: jax.Array, model: mjx.Model = None) -> mjx.Data:
+    def pipeline_step(self, data: mjx.Data, action: jax.Array, model: mjx.Model = None,
+                      frog_tau: jax.Array = None) -> mjx.Data:
         """`MjxEnv.pipeline_step`, through the BAM servo model when it is
-        active -- `data.ctrl` (the previous goals) feeds its command delay."""
-        if self.servo_model != "bam":
-            return super().pipeline_step(data, action, model=model)
+        active -- `data.ctrl` (the previous goals) feeds its command delay.
+
+        With `frog_tau` (N*m) and a position-servo frog, the frog's entry of
+        `action` is ignored: its goal is recomputed from the present hinge
+        angle every substep (`utils_envs.torque_servo_goal`) -- see the class
+        docstring."""
         model = self.mjx_model if model is None else model
-        return utils_bam.bam_pipeline_step(
-            model, data, action, self.n_frames, self._bam_idx, self._bam_params)
+        frog = self._frog_loop if (frog_tau is not None and self._frog_is_servo) else None
+        if self.servo_model == "bam":
+            return utils_bam.bam_pipeline_step(
+                model, data, action, self.n_frames, self._bam_idx, self._bam_params,
+                frog=frog, frog_tau=frog_tau)
+        if frog is None:
+            return super().pipeline_step(data, action, model=model)
+
+        def substep(d, _):
+            g = torque_servo_goal(d.qpos[frog.qadr], frog_tau, frog.kp, frog.max_err, frog.lo, frog.hi)
+            return mjx.step(model, d.replace(ctrl=action.at[frog.aid].set(g))), None
+
+        data, _ = jax.lax.scan(substep, data, None, length=self.n_frames)
+        return data
 
     # ------------------------------------------------------------------
     def effective_model(
@@ -510,6 +571,8 @@ class ErhuEnv(MjxEnv):
             # applied to the model every step, see `effective_model`.
             "erhu_drift": drift,
             "action_history": jp.zeros((self.n_stack, self.action_size)),
+            # Commanded bow_frog_hinge torque (N*m) -- see the class docstring.
+            "frog_tau": jp.asarray(0.0),
             "prev_bow_mid_local": self._relative(mid, self._erhu_root_id, data),
             "contact_steps": jp.asarray(0.0),
             "bow_a_force_ema": jp.asarray(0.0),
@@ -579,12 +642,12 @@ class ErhuEnv(MjxEnv):
             *pose,
             jp.reshape(desired_velocity, (1,)), jp.reshape(desired_pressure, (1,)),
             jp.reshape(forbidden_dist, (1,)),
-            # Current bow_frog_hinge motor torque (N*m) that action[5] is a
+            # Commanded bow_frog_hinge torque (N*m) that action[5] is a
             # delta on -- without it the policy can't know the state its
             # torque action integrates (MDP property). Exact, not noised:
             # it's a commanded state the controller knows, like
             # action_history.
-            jp.reshape(data.ctrl[self._frog_aid], (1,)),
+            jp.reshape(info["frog_tau"], (1,)),
             info["action_history"].reshape(-1),
         ])
         # Sensor noise, covering the measurement blocks above (everything up
@@ -766,18 +829,23 @@ class ErhuEnv(MjxEnv):
         )
 
         # action[:5]: a delta on the arm servo targets already held in ctrl
-        # (rad). action[5]: a delta on the bow_frog_hinge motor torque
-        # already held in ctrl (N*m) -- see the class docstring. Both land in
-        # ctrl, clamped to the actuators' ctrlrange (which bounds the targets
-        # to the joint range and the torque to +-max_frog_torque).
-        delta_scale = jp.concatenate([
-            jp.full((self._frog_aid,), self.max_ctrl_delta),
-            jp.asarray([self.max_frog_torque_delta]),
-        ])
-        ctrl = prev_data.ctrl + action * delta_scale
+        # (rad), clamped to their ctrlrange (the joint range). action[5]: a
+        # delta on the commanded frog torque held in info (N*m), clamped to
+        # +-max_frog_torque. A <motor> frog takes that torque as its ctrl; a
+        # position-servo frog's goal is set from it every physics substep
+        # inside `pipeline_step` (see the class docstring), so its ctrl entry
+        # here just carries the last goal through.
+        frog_tau = jp.clip(
+            state.info["frog_tau"] + action[self._frog_aid] * self.max_frog_torque_delta,
+            -self.max_frog_torque, self.max_frog_torque)
+        ctrl = prev_data.ctrl + jp.concatenate([
+            action[:self._frog_aid] * self.max_ctrl_delta, jp.zeros(1)])
+        if not self._frog_is_servo:
+            ctrl = ctrl.at[self._frog_aid].set(frog_tau)
         ctrl = jp.clip(ctrl, self._ctrl_lo, self._ctrl_hi)
 
-        data = self.pipeline_step(prev_data, ctrl, model=model)
+        data = self.pipeline_step(prev_data, ctrl, model=model,
+                                  frog_tau=frog_tau if self._frog_is_servo else None)
 
         info: Dict[str, Any] = state.info.copy()
         k = self._step_kinematics(data, info, model)
@@ -789,6 +857,7 @@ class ErhuEnv(MjxEnv):
 
         done = terminated.astype(jp.float32)
 
+        info["frog_tau"] = frog_tau
         info["action_history"] = jp.concatenate(
             [info["action_history"][1:], action[None, :]], axis=0
         )

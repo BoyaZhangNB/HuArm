@@ -1,0 +1,327 @@
+<mujoco model="erhu_arm_v3">
+    <!-- Replica of the ErhuArm v2 Fusion design (Default Project / ErhuArm v2).
+         Body/joint names, actuators, bow and contact pairs are identical to
+         arm.xml, so ErhuEnv(xml_path="huarm/arm_v2.xml") loads it. What changes:
+         - links between servo axes are capped at 130 mm: joint1->joint2 is
+           130 mm (arm.xml 200) and joint3->joint4 is 130 mm (arm.xml 250);
+         - every link is the printed CAD part plus its STS3215 servo, with mass
+           and inertia from the meshes instead of density-1000 capsules;
+         - the base mount is fixed: joint1 moves from the "base" body (which in
+           arm.xml spun a 0.52 kg sphere with it) to "link1";
+         - joint1..5 ranges are the collision-free limits measured on the CAD
+           (joint5 stops at 112 deg, where link4 reaches the base mount at joint2 = 0);
+         - servo forcerange is the 12 V STS3215 stall torque (2.94 N*m), and the
+           servo gains, joint damping/frictionloss/armature come from the BAM
+           STS3215 12 V model (see the actuator comment);
+         - the J3/J4/frog servos sit 44 mm below the bow plane along their own
+           axes, which changes mass distribution but not the joint axes. -->
+
+    <!-- arm_v3 = arm_v2 (generated from it by gen_arm_v3.py) except that the
+         frog servo drives only the clamp, and the bow hangs off the clamp on
+         three 11.46 N*m/rad springs (sideways about the frog hinge axis,
+         up/down, twist), so unloaded and at steady state the bow follows the
+         servo like v2's. The frog is an STS3215 position servo at P = 4
+         (v2: an ideal torque motor), with the arm servos' joint
+         friction/armature; see the actuator comment. -->
+
+    <compiler angle="radian" autolimits="true"/>
+
+    <default>
+        <default class="arm">
+            <!-- Matches the arm servos' ctrlrange, so a commanded
+                 position target is always physically reachable. -->
+            <joint damping="0.5" range="-3.14 3.14"/>
+            <geom type="capsule"
+                rgba="0.2 0.5 0.8 1"
+                density="1000"
+                size="0.02" contype="0" conaffinity="0"/>
+            <position kp="400" kv="8" ctrlrange="-3.14 3.14"/>
+        </default>
+
+        <default class="bow_hair">
+            <geom type="capsule" size="0.0004" rgba="0.95 0.92 0.85 1"
+                  contype="2" conaffinity="1"
+                  friction="1.2 0.02 0.001" solref="0.015 1" solimp="0.9 0.95 0.002" condim="3"/>
+        </default>
+
+        <default class="bow_hair_string_contact">
+            <!-- Bow hair (r=0.4mm) and string (r=0.6mm) are both knife-thin,
+                 so the contact `margin` is effectively the only compliance
+                 zone standing in for the real hair ribbon's give. The old
+                 solimp d0=0.9 made that zone act like a digital switch
+                 force went from 0N to ~8N in well under 1mm of travel, so
+                 ordinary sub-mrad control noise flickered the hair on/off
+                 the string every few steps (jittery contact force, unusable
+                 "touching" flag). d0 near 0 instead ramps stiffness up
+                 gradually across `margin`, turning that same travel into a
+                 smooth spring confirmed to remove the flicker under
+                 injected 0.5mrad actuator noise (34/2000 steps -> 0/2000). -->
+            <pair condim="3"
+                  friction="0.4 0.4 0.02 0.001 0.001"
+                  solref="0.015 4"
+                  solimp="0.02 0.9 0.0035 0.5 2"
+                  margin="0.004"
+                  gap="0.02"/>
+        </default>
+
+        <default class="bow_stick_string_contact">
+            <!-- The wood parts of the bow (frog + both stick ends) should
+                 never actually touch the strings in normal play; this pair
+                 exists purely as an anti-tunneling backstop, not to be
+                 tuned for a smooth "touching" signal like the hair pairs
+                 above. margin=0.004 covers several timesteps of travel at
+                 the bow's ~0.5 m/s working speed (0.001 m/step @ dt=0.002s
+                 in erhu.xml), so the solver always sees the approach before
+                 the knife-thin string geometry could be skipped over
+                 within a single step. -->
+            <pair condim="3"
+                  friction="0.3 0.3 0.005 0.0001 0.0001"
+                  solref="0.01 1"
+                  solimp="0.9 0.95 0.001"
+                  margin="0.004"/>
+        </default>
+
+        <!-- CAD meshes: visual + inertia only. Like the capsules they replace
+             (contype=0), the arm never collides. Part masses are 15 %-infill
+             PLA prints (1.2 mm solid shell), servos 55 g each, inertia from the
+             mesh at uniform density. -->
+        <default class="arm_visual">
+            <geom type="mesh" contype="0" conaffinity="0" group="1"/>
+        </default>
+    </default>
+
+    <asset>
+        <mesh name="base_mount" file="meshes/erhu_arm_v2/base_mount.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="link1" file="meshes/erhu_arm_v2/link1.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="link2" file="meshes/erhu_arm_v2/link2.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="link3" file="meshes/erhu_arm_v2/link3.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="link4" file="meshes/erhu_arm_v2/link4.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="link5" file="meshes/erhu_arm_v2/link5.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="bow_clamp" file="meshes/erhu_arm_v2/bow_clamp.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="bow_jaw" file="meshes/erhu_arm_v2/bow_jaw.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="sts3215" file="meshes/erhu_arm_v2/sts3215.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="link1_idler" file="meshes/erhu_arm_v2/link1_idler.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="link2_idler" file="meshes/erhu_arm_v2/link2_idler.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="link3_idler" file="meshes/erhu_arm_v2/link3_idler.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="link4_idler" file="meshes/erhu_arm_v2/link4_idler.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="link5_idler" file="meshes/erhu_arm_v2/link5_idler.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="clips_j1" file="meshes/erhu_arm_v2/clips_j1.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="clips_j2" file="meshes/erhu_arm_v2/clips_j2.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="clips_j5" file="meshes/erhu_arm_v2/clips_j5.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="clips_j3" file="meshes/erhu_arm_v2/clips_j3.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="clips_j4" file="meshes/erhu_arm_v2/clips_j4.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+        <mesh name="clips_jf" file="meshes/erhu_arm_v2/clips_jf.stl" scale="0.001 0.001 0.001" inertia="exact"/>
+    </asset>
+
+    <worldbody>
+        <body name="base" pos="0 0 1" childclass="arm" euler="0 0 3.14">
+            <geom name="base_mount_geom" class="arm_visual" mesh="base_mount" mass="0.0392" pos="0 0 0" rgba="0.82 0.80 0.76 1"/>
+            <geom name="clips_j1_geom" class="arm_visual" mesh="clips_j1" mass="0.0004" pos="0 0 0" rgba="0.82 0.80 0.76 1"/>
+            <geom name="servo_j1_geom" class="arm_visual" mesh="sts3215" mass="0.055" pos="0 0 0.0125" quat="0.5 -0.5 0.5 0.5" rgba="0.12 0.12 0.13 1"/>
+
+            <body name="link1" pos="0 0 0">
+                <joint name="joint1" type="hinge" axis="0 1 0" damping="0.03777" frictionloss="0.1491" armature="0.02342" range="-1.5708 1.5708"/>
+                <geom name="link1_geom" class="arm_visual" mesh="link1" mass="0.0579" pos="0 0 0" rgba="0.82 0.80 0.76 1"/>
+                <geom name="link1_idler_geom" class="arm_visual" mesh="link1_idler" mass="0.0110" pos="0 0 0" rgba="0.82 0.80 0.76 1"/>
+                <geom name="clips_j2_geom" class="arm_visual" mesh="clips_j2" mass="0.0004" pos="0 0 0" rgba="0.82 0.80 0.76 1"/>
+                <geom name="servo_j2_geom" class="arm_visual" mesh="sts3215" mass="0.055" pos="0 0 -0.1175" quat="0.5 -0.5 0.5 0.5" rgba="0.12 0.12 0.13 1"/>
+
+                <body name="joint2_body" pos="0 0 -0.13">
+                    <joint name="joint2" type="hinge" axis="0 1 0" damping="0.03777" frictionloss="0.1491" armature="0.02342" range="-3.1416 0.9599"/>
+                    <geom name="link2_geom" class="arm_visual" mesh="link2" mass="0.0533" pos="0 0 0.13" rgba="0.82 0.80 0.76 1"/>
+                    <geom name="link2_idler_geom" class="arm_visual" mesh="link2_idler" mass="0.0112" pos="0 0 0.13" rgba="0.82 0.80 0.76 1"/>
+                    <geom name="clips_j5_geom" class="arm_visual" mesh="clips_j5" mass="0.0004" pos="0 0 0.13" rgba="0.82 0.80 0.76 1"/>
+                    <geom name="servo_j5_geom" class="arm_visual" mesh="sts3215" mass="0.055" pos="-0.1 0 -0.0125" quat="-0.5 0.5 0.5 0.5" rgba="0.12 0.12 0.13 1"/>
+
+                    <body name="joint5_body" pos="-0.1 0 0">
+                        <joint name="joint5" type="hinge" axis="0 1 0" damping="0.03777" frictionloss="0.1491" armature="0.02342" range="-0.1745 1.9548"/>
+                        <geom name="link3_geom" class="arm_visual" mesh="link3" mass="0.0395" pos="0.1 0 0.13" rgba="0.82 0.80 0.76 1"/>
+                        <geom name="link3_idler_geom" class="arm_visual" mesh="link3_idler" mass="0.0091" pos="0.1 0 0.13" rgba="0.82 0.80 0.76 1"/>
+                        <geom name="clips_j3_geom" class="arm_visual" mesh="clips_j3" mass="0.0004" pos="0.1 0 0.13" rgba="0.82 0.80 0.76 1"/>
+                        <geom name="servo_j3_geom" class="arm_visual" mesh="sts3215" mass="0.055" pos="-0.0625 0 -0.044" quat="1 0 0 0" rgba="0.12 0.12 0.13 1"/>
+
+                        <body name="joint3_body" pos="-0.05 0 0">
+                            <joint name="joint3" type="hinge" axis="0 0 1" damping="0.03777" frictionloss="0.1491" armature="0.02342" range="-1.9199 1.9199"/>
+                            <geom name="link4_geom" class="arm_visual" mesh="link4" mass="0.0455" pos="0.15 0 0.13" rgba="0.82 0.80 0.76 1"/>
+                            <geom name="link4_idler_geom" class="arm_visual" mesh="link4_idler" mass="0.0095" pos="0.15 0 0.13" rgba="0.82 0.80 0.76 1"/>
+                            <geom name="clips_j4_geom" class="arm_visual" mesh="clips_j4" mass="0.0004" pos="0.15 0 0.13" rgba="0.82 0.80 0.76 1"/>
+                            <geom name="servo_j4_geom" class="arm_visual" mesh="sts3215" mass="0.055" pos="-0.1175 0 -0.044" quat="0 0 0 1" rgba="0.12 0.12 0.13 1"/>
+
+                            <body name="joint4_body" pos="-0.13 0 0">
+                                <joint name="joint4" type="hinge" axis="0 0 1" damping="0.03777" frictionloss="0.1491" armature="0.02342" range="-2.6180 2.6180"/>
+                                <geom name="link5_geom" class="arm_visual" mesh="link5" mass="0.0331" pos="0.28 0 0.13" rgba="0.82 0.80 0.76 1"/>
+                                <geom name="link5_idler_geom" class="arm_visual" mesh="link5_idler" mass="0.0144" pos="0.28 0 0.13" rgba="0.82 0.80 0.76 1"/>
+                                <geom name="clips_jf_geom" class="arm_visual" mesh="clips_jf" mass="0.0004" pos="0.28 0 0.13" rgba="0.82 0.80 0.76 1"/>
+                                <geom name="servo_frog_geom" class="arm_visual" mesh="sts3215" mass="0.055" pos="-0.0875 0 -0.044" quat="0 0 0 1" rgba="0.12 0.12 0.13 1"/>
+
+                                <body name="end_effector" pos="-0.1 0 0">
+                                    <body name="bow_frog" pos="0 0 0" euler="-1.5708 3.14 0">
+
+                                        <joint name="bow_frog_hinge"
+                                            type="hinge"
+                                            axis="0 1 0"
+                                            damping="0.03777"
+                                            frictionloss="0.1491"
+                                            armature="0.02342"
+                                            limited="true"
+                                            range="-1.57 1.57"/>
+
+                                        <geom name="bow_clamp_geom" class="arm_visual" mesh="bow_clamp" mass="0.0125" pos="-0.38 -0.13 0.000605686" quat="0.000563087 0.000563089 -0.707105 0.707108" rgba="0.82 0.80 0.76 1"/>
+                                        <geom name="bow_jaw_geom" class="arm_visual" mesh="bow_jaw" mass="0.0089" pos="-0.38 -0.13 0.000605686" quat="0.000563087 0.000563089 -0.707105 0.707108" rgba="0.82 0.80 0.76 1"/>
+
+                                        <!-- arm_v3: the bow rides on three rotational springs through the frog
+                                             hinge point, 11.46 N*m/rad (~1 N*m per 5 deg) each, rest
+                                             angle 0 (aligned with the clamp), damping ratio 2.5 (overdamped):
+                                             bow_spring_hinge about the frog hinge axis (sideways, +-10 deg),
+                                             bow_spring_pitch about x (the hair middle swings up/down, hard
+                                             stop at +-1.5 cm there) and bow_spring_roll about z (twist about
+                                             the bow, +-10 deg). No encoders: ErhuEnv observes none of them. -->
+                                        <body name="bow_body" pos="0 0 0">
+                                            <joint name="bow_spring_hinge" type="hinge" axis="0 1 0"
+                                                   stiffness="11.46" springref="0" damping="1.007"
+                                                   limited="true" range="-0.1745 0.1745"/>
+                                            <joint name="bow_spring_pitch" type="hinge" axis="1 0 0"
+                                                   stiffness="11.46" springref="0" damping="1.007"
+                                                   limited="true" range="-0.0626 0.0626"/>
+                                            <joint name="bow_spring_roll" type="hinge" axis="0 0 1"
+                                                   stiffness="11.46" springref="0" damping="0.0398"
+                                                   limited="true" range="-0.1745 0.1745"/>
+
+                                            <geom name="frog_geom" type="capsule" size="0.008 0.02" rgba="0.2 0.5 0.05 1" mass="0.02"/>
+
+                                            <body name="bow_link_0" pos="0.005 0 0.025" zaxis="1 0 1">
+                                                <geom name="bow_geom_0" type="capsule" fromto="0 0 0  0 0 0.02" size="0.005" rgba="0.4 0.25 0.1 1" mass="0.004"/>
+
+                                                <body name="bow_link_1" pos="-0 0 0.02" zaxis="-1 0 1">
+                                                    <geom name="bow_geom_1" type="capsule" fromto="0 0 0  0 0 0.41" size="0.005" rgba="0.4 0.25 0.1 1" mass="0.008" contype="2" conaffinity="1"/>
+
+                                                    <body name="bow_link_7" pos="0 0 0.41">
+                                                        <geom name="bow_geom_7" type="capsule" fromto="0 0 0  -0.02 0 0.04" size="0.005" rgba="0.4 0.25 0.1 1" mass="0.008"/>
+
+                                                        <body name="bow_tip" pos="-0.02 0 0.04">
+                                                            <geom name="bow_tip_geom" type="capsule" fromto="0 0 0  0 0 0.03" size="0.004" rgba="0.4 0.25 0.1 1" mass="0.004"/>
+                                                            <site name="bow_tip_site" pos="0 0 0.03" size="0.003"/>
+
+                                                            <body name="bow_hair" pos="0 0 0">
+                                                                <geom name="bow_hair_geom" class="bow_hair" fromto="0 0 0  0 0 -0.5" mass="0.002016"/>
+                                                                <site name="bow_hair_frog_site" pos="0 0 0" size="0.0005"/>
+                                                                <site name="bow_hair_tip_site" pos="0 0 -0.5" size="0.0005"/>
+                                                            </body>
+                                                        </body>
+                                                    </body>
+                                                </body>
+                                            </body>
+                                        </body>
+
+                                    </body>
+
+                                </body>
+
+                            </body>
+
+                        </body>
+
+                    </body>
+
+                </body>
+
+            </body>
+
+        </body>
+
+    </worldbody>
+
+    <actuator>
+        <!-- arm_v2: joint1..5 are Feetech STS3215 12 V servos at firmware
+             P register 32, from the BAM m6 identification (Rhoban/bam PR #20,
+             huarm/actuators/feetech_sts3215_12V_m6.json): kp =
+             error_gain*error_gain_ratio*P*vin*kt/R = 37.23 N*m/rad, kv =
+             back-EMF kt^2/R = 1.23 N*m*s, forcerange = datasheet stall
+             (2.94 N*m, clipping the total motor torque like bam's
+             max_current); the joints carry viscous damping 0.03777 N*m*s,
+             frictionloss 0.1491 N*m (m6 base) and armature
+             0.02342 kg*m^2. ErhuEnv (envs/utils_bam.py) adds the rest of
+             the m6 model per substep in MJX -- load-dependent friction,
+             firmware rate limit, duty-cycle clip and a pure command delay of
+             dynprm[0] = 5.6 ms, keeping the servo's internal target
+             in act -- and huarm/bam_servo.py on CPU. With plain mj_step the
+             filter time constant stands in for that delay.
+             The comment below describes arm.xml's original tuning; only the
+             frog motor is unchanged from it. -->
+        <!-- Joint-space position servos with a first-order "filter"
+             activation state: ctrl is a joint angle target (rad), low-pass
+             filtered (time constant dynprm[0], standing in for actuation
+             delay) into act, and the PD law tracks it:
+             force = kp*(act - qpos) - kv*qvel, i.e. gainprm[0] = kp,
+             biasprm[1] = -kp, biasprm[2] = -kv. There is no integral term,
+             so a static load sags the joint by load/kp (j2/j5 hold ~3 mrad
+             against gravity at the start pose).
+
+             kp is per joint, set as high as it goes before the servo
+             saturates into a forcerange bang-bang limit cycle on a full
+             0.05 rad/step sine sweep at utils_dr's stiffest draw (+15% gain,
+             0.6x delay, 0.8x mass): j2/j5 chatter from kp~800. kv is critical
+             damping at each joint's effective inertia at the threaded start
+             pose (0.082, 0.080, 0.045, 0.035, 0.0048 kg*m^2), kv = 2*sqrt(kp*I).
+
+             forcerange: j5 raised 2 -> 3 N*m (gravity alone takes ~1.3 N*m,
+             so 2 N*m saturated tracking under the heavy-mass draw) and j4
+             1 -> 2 N*m (it carries the reaction of the 1 N*m bow_frog_motor
+             and had no headroom left to hold its pose). -->
+        <general name="joint1" joint="joint1" ctrllimited="true" ctrlrange="-3.14 3.14" forcerange="-2.94 2.94"
+                 dyntype="filter" dynprm="0.005565 0 0"
+                 gaintype="fixed" gainprm="37.23 0 0"
+                 biastype="affine" biasprm="0 -37.23 -1.23"/>
+        <general name="joint2" joint="joint2" ctrllimited="true" ctrlrange="-3.14 3.14" forcerange="-2.94 2.94"
+                 dyntype="filter" dynprm="0.005565 0 0"
+                 gaintype="fixed" gainprm="37.23 0 0"
+                 biastype="affine" biasprm="0 -37.23 -1.23"/>
+        <general name="joint5" joint="joint5" ctrllimited="true" ctrlrange="-3.14 3.14" forcerange="-2.94 2.94"
+                 dyntype="filter" dynprm="0.005565 0 0"
+                 gaintype="fixed" gainprm="37.23 0 0"
+                 biastype="affine" biasprm="0 -37.23 -1.23"/>
+        <general name="joint3" joint="joint3" ctrllimited="true" ctrlrange="-3.14 3.14" forcerange="-2.94 2.94"
+                 dyntype="filter" dynprm="0.005565 0 0"
+                 gaintype="fixed" gainprm="37.23 0 0"
+                 biastype="affine" biasprm="0 -37.23 -1.23"/>
+        <general name="joint4" joint="joint4" ctrllimited="true" ctrlrange="-3.14 3.14" forcerange="-2.94 2.94"
+                 dyntype="filter" dynprm="0.005565 0 0"
+                 gaintype="fixed" gainprm="37.23 0 0"
+                 biastype="affine" biasprm="0 -37.23 -1.23"/>
+
+        <!-- arm_v3: bow_frog_hinge is an STS3215 12 V position servo like the
+             arm's, at firmware P = 4: kp = 4.654 N*m/rad, kv = back-EMF
+             1.23 N*m*s, forcerange = stall. ctrl is a goal angle (rad). The
+             policy still commands a torque: ErhuEnv turns it into the goal
+             q + clip(tau / kp, +-frog_max_err) every physics substep, the
+             conversion hardware/sts_servo.py's ServoTorque does on servo 3,
+             run at the sim rate. Declared last
+             so it is ctrl[-1] / action[-1]. -->
+        <general name="bow_frog_hinge" joint="bow_frog_hinge" ctrllimited="true" ctrlrange="-1.57 1.57" forcerange="-2.94 2.94"
+                 dyntype="filter" dynprm="0.005565 0 0"
+                 gaintype="fixed" gainprm="4.654 0 0"
+                 biastype="affine" biasprm="0 -4.654 -1.23"/>
+    </actuator>
+
+    <include file="erhu.xml"/>
+
+    <contact>
+        <pair name="bow_hair_string_D_pair" class="bow_hair_string_contact"
+              geom1="bow_hair_geom" geom2="string_D_geom"/>
+        <pair name="bow_hair_string_A_pair" class="bow_hair_string_contact"
+              geom1="bow_hair_geom" geom2="string_A_geom"/>
+
+        <!-- Anti-tunneling backstop pairs: the wood bow should never cross
+             the strings, only the hair should touch them. -->
+        <pair name="bow_stick0_string_D_pair" class="bow_stick_string_contact"
+              geom1="bow_geom_0" geom2="string_D_geom"/>
+        <pair name="bow_stick0_string_A_pair" class="bow_stick_string_contact"
+              geom1="bow_geom_0" geom2="string_A_geom"/>
+        <pair name="bow_stick7_string_D_pair" class="bow_stick_string_contact"
+              geom1="bow_geom_7" geom2="string_D_geom"/>
+        <pair name="bow_stick7_string_A_pair" class="bow_stick_string_contact"
+              geom1="bow_geom_7" geom2="string_A_geom"/>
+
+    </contact>
+
+</mujoco>

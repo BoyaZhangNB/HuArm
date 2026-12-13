@@ -34,6 +34,13 @@ physics substep what a static MJCF can't express:
    `frictionloss_range` randomizes the whole friction budget. MJX allocates the
    friction constraint rows from the static `dof_hasfrictionloss` (true: the
    XML's base frictionloss is > 0) and reads their values dynamically.
+
+A servo driven as a torque source (arm_v3's bow_frog_hinge, see `FrogLoop`)
+gets a fourth piece: its goal is not a ctrl held for the whole env step but is
+recomputed every substep from its present angle, goal = q + tau / kp
+(`utils_envs.torque_servo_goal`), like a servo-side torque loop running at the
+physics rate. Its command delay then needs the goals' recent history rather
+than a prev/new pair, so a short buffer of them rides in the substep scan.
 """
 
 from __future__ import annotations
@@ -47,7 +54,7 @@ import mujoco
 import numpy as np
 from mujoco import mjx
 
-from .utils_envs import ARM_JOINT_NAMES, _is_position_servo, joint_to_actuator_id
+from .utils_envs import ARM_JOINT_NAMES, _is_position_servo, joint_to_actuator_id, torque_servo_goal
 
 
 class BamParams(NamedTuple):
@@ -133,6 +140,23 @@ def bam_indices(mj_model, joint_names=ARM_JOINT_NAMES) -> BamIndices:
     return BamIndices(as_i32(aids), as_i32(dofs), as_i32(qadr), as_i32(actadr))
 
 
+class FrogLoop(NamedTuple):
+    """Static description of a BAM servo driven as a torque source -- see the
+    module docstring. Python scalars, so they compile in as constants."""
+    pos: int        # its index within BamIndices.aids
+    aid: int        # its actuator id
+    qadr: int       # its joint's qpos address
+    kp: float       # nominal N*m/rad the torque -> goal conversion assumes
+    max_err: float  # rad, cap on the goal's offset from the present angle
+    lo: float       # goal range (the actuator's ctrlrange)
+    hi: float
+
+
+# Substeps of goal history kept for the torque-driven servo's command delay;
+# the delay must stay below (GOAL_HISTORY - 1) substeps -- ErhuEnv checks it.
+GOAL_HISTORY = 8
+
+
 def _dof_friction_force(d: mjx.Data) -> jax.Array:
     """Generalized force of the dof-frictionloss constraint rows, shape (nv,)."""
     impl = d._impl
@@ -142,10 +166,18 @@ def _dof_friction_force(d: mjx.Data) -> jax.Array:
 
 
 def bam_pipeline_step(model: mjx.Model, data: mjx.Data, ctrl: jax.Array,
-                      n_frames: int, idx: BamIndices, p: BamParams) -> mjx.Data:
+                      n_frames: int, idx: BamIndices, p: BamParams,
+                      frog: FrogLoop = None, frog_tau: jax.Array = None) -> mjx.Data:
     """Integrates n_frames physics substeps with ctrl as the new servo goals
     (and `data.ctrl` the previous ones, for the command delay) -- see the
-    module docstring. Drop-in for `MjxEnv.pipeline_step`."""
+    module docstring. Drop-in for `MjxEnv.pipeline_step`.
+
+    With `frog`, that servo ignores ctrl: every substep its goal is
+    `torque_servo_goal` of its present angle and `frog_tau` (N*m), and the
+    servo acts on the goal sent `delay` earlier, read from a GOAL_HISTORY
+    buffer seeded with `data.ctrl[frog.aid]` (the last goal of the previous
+    step -- older goals are taken to equal it). The last goal sent is left in
+    `data.ctrl[frog.aid]` for the next step."""
     dt = model.opt.timestep
     prev_goal = data.ctrl[idx.aids]
     goal = ctrl[idx.aids]
@@ -154,10 +186,30 @@ def bam_pipeline_step(model: mjx.Model, data: mjx.Data, ctrl: jax.Array,
     max_step = p.max_velocity * dt
     max_err = p.duty_torque / model.actuator_gainprm[idx.aids, 0]
 
-    def substep(d, i):
+    if frog is not None:
+        # The frog's delay in substeps, as a buffer position: hist[k] is the
+        # goal sent k substeps before the current one (hist[0] is this
+        # substep's), and the servo sees hist interpolated at k = delay/dt --
+        # the same linear blend across a substep as `w` below.
+        k_delay = jnp.clip(delay[frog.pos] / dt, 0.0, GOAL_HISTORY - 1.001)
+        k0 = jnp.floor(k_delay).astype(jnp.int32)
+        k_frac = k_delay - k0
+        hist0 = jnp.full((GOAL_HISTORY,), data.ctrl[frog.aid])
+    else:
+        hist0 = jnp.zeros((0,))
+
+    def substep(carry, i):
+        d, hist = carry
         # 1. command delay (fractional on the substep it ends in)
         w = jnp.clip(((i + 1) * dt - delay) / dt, 0.0, 1.0)
         target = prev_goal + w * (goal - prev_goal)
+        ctrl_i = ctrl
+        if frog is not None:
+            # torque loop at the physics rate: a fresh goal from the present angle
+            g = torque_servo_goal(d.qpos[frog.qadr], frog_tau, frog.kp, frog.max_err, frog.lo, frog.hi)
+            hist = jnp.concatenate([g[None], hist[:-1]])
+            target = target.at[frog.pos].set(hist[k0] + k_frac * (hist[k0 + 1] - hist[k0]))
+            ctrl_i = ctrl.at[frog.aid].set(g)
         # 2. firmware rate limit on the internal target
         act = d.act[idx.actadr]
         q_target = jnp.clip(target, act - max_step, act + max_step)
@@ -172,9 +224,9 @@ def bam_pipeline_step(model: mjx.Model, data: mjx.Data, ctrl: jax.Array,
         frictionloss = compute_frictions(p, motor, external, qvel) * friction_scale
         m = model.replace(dof_frictionloss=model.dof_frictionloss.at[idx.dofs].set(frictionloss))
 
-        d = d.replace(ctrl=ctrl, act=d.act.at[idx.actadr].set(q_drive))
+        d = d.replace(ctrl=ctrl_i, act=d.act.at[idx.actadr].set(q_drive))
         d = mjx.step(m, d)
-        return d.replace(act=d.act.at[idx.actadr].set(q_target)), None
+        return (d.replace(act=d.act.at[idx.actadr].set(q_target)), hist), None
 
-    data, _ = jax.lax.scan(substep, data, jnp.arange(n_frames))
+    (data, _), _ = jax.lax.scan(substep, (data, hist0), jnp.arange(n_frames))
     return data

@@ -15,6 +15,10 @@ Randomized every `reset()` (see `domain_randomize`):
     erhu pose           where the instrument sits, drawn from the pre-solved
                         pool in `utils_envs.build_erhu_pose_pool`, plus a slow
                         drift over the episode -- see `sample_erhu_drift`.
+    bow spring          arm_v3's bow_spring_hinge: stiffness and damping
+                        ratio zeta, each on a factor of its own (damping is
+                        recomputed so zeta holds under the drawn k and bow
+                        mass).
     contact params      solref/solimp on the bow-hair/string contact pairs.
     string friction     the bow-hair/string pairs' sliding friction (and the
                         string geoms', for consistency), on an extra factor
@@ -34,9 +38,12 @@ The result is a dict of `mjx.Model` field overrides, carried in
 from dataclasses import dataclass, fields
 from typing import Any, Dict, Mapping, Tuple
 
+import copy
+
 import jax
 import jax.numpy as jnp
 import mujoco
+import numpy as np
 from mujoco import mjx
 
 from .utils_envs import (
@@ -44,9 +51,12 @@ from .utils_envs import (
 )
 
 
-BOW_BODY_NAMES = ("bow_frog", "bow_link_0", "bow_link_1", "bow_link_7", "bow_tip", "bow_hair")
+# bow_body is arm_v3's sprung bow (see huarm/gen_arm_v3.py); names a model
+# lacks are skipped by `dr_indices`.
+BOW_BODY_NAMES = ("bow_frog", "bow_body", "bow_link_0", "bow_link_1", "bow_link_7", "bow_tip", "bow_hair")
 STRING_GEOM_NAMES = ("string_D_geom", "string_A_geom")
 HAIR_PAIR_NAMES = ("bow_hair_string_D_pair", "bow_hair_string_A_pair")
+SPRING_JOINT_NAMES = ("bow_spring_hinge",)  # arm_v3 only
 
 
 @dataclass(frozen=True)
@@ -66,6 +76,9 @@ class DomainRandConfig:
     actuator_gain_range: Tuple[float, float] = (0.85, 1.15)  # kp, per actuator
     actuator_damping_range: Tuple[float, float] = (0.8, 1.25)  # kv, per actuator
     actuator_delay_range: Tuple[float, float] = (0.6, 1.6)  # filter time constant (BAM: command delay)
+    # arm_v3's bow_spring_hinge -- see `randomize_model`; no-op without it.
+    spring_stiffness_range: Tuple[float, float] = (0.8, 1.2)  # k
+    spring_zeta_range: Tuple[float, float] = (0.8, 1.2)       # damping ratio
     # Contact compliance -- bow-hair/string pairs only, see `randomize_model`.
     solref_time_range: Tuple[float, float] = (0.7, 1.4)
     solref_damp_range: Tuple[float, float] = (0.8, 1.25)
@@ -99,14 +112,54 @@ def dr_indices(mj_model) -> Dict[str, Any]:
     """Static index arrays naming the parts `domain_randomize` treats
     specially, resolved once at env init instead of on every reset."""
 
-    def ids(objtype, names):
-        return jnp.asarray([mujoco.mj_name2id(mj_model, objtype, n) for n in names], dtype=jnp.int32)
+    def ids(objtype, names, optional=False):
+        found = [mujoco.mj_name2id(mj_model, objtype, n) for n in names]
+        if optional:
+            # mj_name2id's -1 for a missing name would index the last entry.
+            found = [i for i in found if i >= 0]
+        return jnp.asarray(found, dtype=jnp.int32)
 
+    spring_jnts = ids(mujoco.mjtObj.mjOBJ_JOINT, SPRING_JOINT_NAMES, optional=True)
     return {
-        "bow_bodies": ids(mujoco.mjtObj.mjOBJ_BODY, BOW_BODY_NAMES),
+        **_spring_inertia_shares(mj_model, spring_jnts),
+        "bow_bodies": ids(mujoco.mjtObj.mjOBJ_BODY, BOW_BODY_NAMES, optional=True),
         "string_geoms": ids(mujoco.mjtObj.mjOBJ_GEOM, STRING_GEOM_NAMES),
         "hair_pairs": ids(mujoco.mjtObj.mjOBJ_PAIR, HAIR_PAIR_NAMES),
+        # Empty for models without the spring, which makes its DR a no-op.
+        "spring_jnts": spring_jnts,
+        "spring_dofs": jnp.asarray(mj_model.jnt_dofadr[np.asarray(spring_jnts, dtype=int)], dtype=jnp.int32),
     }
+
+
+def _spring_inertia_shares(mj_model, spring_jnts) -> Dict[str, Any]:
+    """Each body's share of the bow's inertia about `bow_spring_hinge`
+    (kg*m^2, shape (nbody,), zero outside the sprung subtree), at nominal
+    mass. That inertia is the same in every pose (it is about the subtree's
+    own hinge) and linear in each body's mass factor, since mass and inertia
+    are scaled together, so `randomize_model` gets the randomized inertia as
+    `mass_factor @ shares`. All zeros for models without the spring."""
+    shares = np.zeros(mj_model.nbody)
+    if len(spring_jnts):
+        jid = int(spring_jnts[0])
+        dof, root = mj_model.jnt_dofadr[jid], mj_model.jnt_bodyid[jid]
+        m = copy.copy(mj_model)  # a full copy: the masses below are zeroed
+        d = mujoco.MjData(m)
+        M = np.zeros((m.nv, m.nv))
+        for b in range(m.nbody):
+            a = b  # walk up: is b in the subtree under the spring hinge?
+            while a not in (0, root):
+                a = m.body_parentid[a]
+            if a != root:
+                continue
+            m.body_mass[:] = 0.0
+            m.body_inertia[:] = 0.0
+            m.body_mass[b] = mj_model.body_mass[b]
+            m.body_inertia[b] = mj_model.body_inertia[b]
+            m.dof_armature[dof] = 0.0
+            mujoco.mj_forward(m, d)
+            mujoco.mj_fullM(m, d, M)
+            shares[b] = M[dof, dof]
+    return {"spring_inertia_shares": jnp.asarray(shares)}
 
 
 def _factor(rng: jax.Array, shape: Tuple[int, ...], value_range: Tuple[float, float]) -> jax.Array:
@@ -160,12 +213,27 @@ def randomize_model(mjx_model, rng: jax.Array, cfg: DomainRandConfig,
     # single physical object -- its parts do not get heavier independently).
     # Inertia is scaled with mass so the bodies stay physically consistent.
     mass_factor = _factor(keys[3], m.body_mass.shape, cfg.mass_range)
-    mass_factor = mass_factor.at[idx["bow_bodies"]].multiply(
-        _factor(keys[4], (), cfg.bow_mass_range))
+    bow_factor = _factor(keys[4], (), cfg.bow_mass_range)
+    mass_factor = mass_factor.at[idx["bow_bodies"]].multiply(bow_factor)
     body_mass = m.body_mass * mass_factor
     body_inertia = m.body_inertia * mass_factor[:, None]
 
     dof_damping = m.dof_damping * _factor(keys[5], m.dof_damping.shape, cfg.damping_range)
+
+    # Bow spring (arm_v3): k on one factor, and the damping ratio
+    # zeta = c / (2*sqrt(k*I)) on another. The damping is set from the
+    # nominal c rather than jittered by `damping_range`, scaled so zeta lands
+    # exactly on zeta_nom * f_zeta under the drawn k and the drawn bow
+    # masses (I from `_spring_inertia_shares`).
+    # (Keys folded in, not split, so the draws above stay what they were.)
+    k_rng, zeta_rng = jax.random.split(jax.random.fold_in(rng, 11))
+    f_k = _factor(k_rng, (), cfg.spring_stiffness_range)
+    f_zeta = _factor(zeta_rng, (), cfg.spring_zeta_range)
+    shares = idx["spring_inertia_shares"]
+    inertia_ratio = (mass_factor @ shares) / jnp.maximum(shares.sum(), 1e-12)
+    jnt_stiffness = m.jnt_stiffness.at[idx["spring_jnts"]].multiply(f_k)
+    dof_damping = dof_damping.at[idx["spring_dofs"]].set(
+        m.dof_damping[idx["spring_dofs"]] * f_zeta * jnp.sqrt(f_k * inertia_ratio))
     # One factor per dof; with the BAM servo model this scales its whole m6
     # friction budget (utils_bam reads it back as dof_frictionloss / friction_base).
     dof_frictionloss = m.dof_frictionloss * _factor(
@@ -200,6 +268,7 @@ def randomize_model(mjx_model, rng: jax.Array, cfg: DomainRandConfig,
         body_mass=body_mass,
         body_inertia=body_inertia,
         dof_damping=dof_damping,
+        jnt_stiffness=jnt_stiffness,
         dof_frictionloss=dof_frictionloss,
         actuator_gainprm=actuator_gainprm,
         actuator_biasprm=actuator_biasprm,

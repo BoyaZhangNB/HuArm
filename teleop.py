@@ -590,13 +590,14 @@ def main():
                         # action[5]: delta-toward-target conversion against
                         # the operator's live `torque` target (an absolute
                         # N*m value, not a delta-from-origin like x/y/z) and
-                        # the torque the frog motor currently holds in ctrl.
-                        # solve_ik leaves that motor's slot at prev_ctrl, so
-                        # it's simply overwritten here.
+                        # the torque currently commanded (`info["frog_tau"]`;
+                        # on arm_v3 the frog's ctrl is a goal angle, not the
+                        # torque). solve_ik leaves the frog's action slot
+                        # untouched, so it's simply overwritten here.
                         target_frog_torque = float(
                             np.clip(pkt["torque"], -env.max_frog_torque, env.max_frog_torque)
                         )
-                        prev_frog_torque = float(state.pipeline_state.ctrl[env._frog_aid])
+                        prev_frog_torque = float(state.info["frog_tau"])
                         action = arm_action.copy()
                         action[env._frog_aid] = np.clip(
                             (target_frog_torque - prev_frog_torque) / env.max_frog_torque_delta,
