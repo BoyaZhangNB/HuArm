@@ -1,0 +1,54 @@
+# Recurrent PPO: GRU policy memory + privileged critic. Run with:
+#   python train.py --config configs/train_ppo_gru.yaml
+#
+# The `memory: gru` alternative to framestacking (`env.n_stack` past actions
+# in the observation) -- see agents/recurrent_ppo_agent.py. The actor reads
+# and writes a GRU hidden state every step; gradients through it are
+# truncated to `bptt_len` steps. The feed-forward critic additionally sees
+# ErhuEnv's privileged (noise-free pose/contact/DR) state.
+#
+# Sized for a GPU. Constraints checked at the first update:
+#   steps_per_iteration % bptt_len == 0
+#   (steps_per_iteration / bptt_len) * num_envs % num_minibatches == 0
+
+algo: ppo
+
+seed: 0
+
+env:
+  xml_path: huarm/arm_v3.xml
+  num_envs: 1024
+  episode_length: 512
+  n_frames: 20  # control freq = 0.002 * n_frames -> 25Hz at 20
+  # Memory comes from the GRU now. Must stay >= 1: the action-smoothness
+  # reward reads action_history[-1].
+  n_stack: 1
+  max_ctrl_delta: 0.05
+  # Domain randomization / obs noise knobs, as in configs/train_sac.yaml:
+  #   dr_config: {enabled: false}
+  #   obs_noise_scale: 0.0
+
+agent:
+  memory: gru            # framestack | gru
+  bptt_len: 15           # truncated-BPTT window (steps)
+  gru_hidden: 128
+  hidden: 256
+  privileged_critic: true
+  lr: 3.0e-4
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_eps: 0.2
+  value_coef: 0.5
+  entropy_coef: 0.01
+  num_epochs: 4
+  num_minibatches: 8
+  max_grad_norm: 0.5
+
+train:
+  num_iterations: 1000
+  steps_per_iteration: 120   # multiple of bptt_len
+  eval_interval: 20
+  eval_episodes: 16
+  live_plot: false
+  metrics_path: metrics_ppo_gru.png
+  checkpoint_path: checkpoints/ppo_gru

@@ -228,15 +228,27 @@ class MetricsLogger:
         plt.close(fig)
         print(f"Saved metrics plot to {save_path}")
 
-    def save(self, save_path="metrics.npz"):
+    def save(self, save_path="metrics.npz", verbose=True):
         """Dump the raw logged values to an .npz: "steps" plus one array per
         metric key (nested keys keep their "/" names, nan where missing)."""
         if not self.history:
-            print("MetricsLogger: nothing to save (no scalar float metrics logged).")
+            if verbose:
+                print("MetricsLogger: nothing to save (no scalar float metrics logged).")
             return
         arrays = {k: np.asarray(v, dtype=np.float64) for k, v in self.history.items()}
         np.savez(save_path, steps=np.asarray(self.steps, dtype=np.float64), **arrays)
-        print(f"Saved metrics values to {save_path}")
+        if verbose:
+            print(f"Saved metrics values to {save_path}")
+
+    def load(self, load_path, max_step=None):
+        """Inverse of save(): replace the logged history with the one in
+        `load_path` (e.g. to continue a resumed run's curves), keeping only
+        steps < `max_step` if given."""
+        npz = np.load(load_path)
+        steps = npz["steps"]
+        keep = np.ones(len(steps), dtype=bool) if max_step is None else steps < max_step
+        self.steps = [int(x) for x in steps[keep]]
+        self.history = {k: [float(x) for x in npz[k][keep]] for k in npz.files if k != "steps"}
 
     def close(self):
         if self.live_plotter is not None:

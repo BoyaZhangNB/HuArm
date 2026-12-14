@@ -1,5 +1,6 @@
 import jax
 import jax.numpy as jp
+from jax.flatten_util import ravel_pytree
 
 import mujoco
 import numpy as np
@@ -394,6 +395,44 @@ class ErhuEnv(MjxEnv):
             sizes=measured, specs=noise_specs, scale=obs_noise_scale,
         )
 
+        # Privileged (critic-only) observation -- see `_privileged_obs`.
+        # Only the DR entries that actually vary are included: the
+        # randomized fields cover whole model arrays (every geom's friction,
+        # every body's mass), most of which DR never touches. Which entries
+        # vary is fixed by the model and `dr_config`, so it's probed once
+        # here from a few draws rather than hand-listed.
+        self._priv_dr_keys, self._priv_dr_idxs = self._probe_varying_dr()
+        self.privileged_layout = {
+            "qpos": int(self._obs_qpos_idxs.shape[0]),
+            "qvel": int(self._obs_qvel_idxs.shape[0]),
+            "pose": 16,
+            # bow_a_force_ema, bow_vel_ema, contact_steps, true audio logit
+            "contact_state": 4,
+            "audio_calib": 2,
+            # offset(3), rot(4), duration(1) -- ravel order of the dict
+            "erhu_drift": 8,
+            "dr_params": int(self._priv_dr_idxs.shape[0]),
+        }
+
+    def _probe_varying_dr(self, n_draws: int = 8):
+        """(sorted keys of `utils_dr.randomize_model`'s output, indices into
+        their `ravel_pytree` vector that differ across draws). Empty when DR
+        is disabled."""
+        if not self.dr_config.enabled:
+            return (), np.zeros((0,), dtype=np.int32)
+        draw = lambda rng: utils_dr.randomize_model(
+            self.mjx_model, rng, self.dr_config, self._dr_idxs)
+        samples = jax.vmap(draw)(jax.random.split(jax.random.PRNGKey(0), n_draws))
+        keys = tuple(sorted(samples))
+        flat = jax.vmap(lambda s: ravel_pytree({k: s[k] for k in keys})[0])(samples)
+        flat = np.asarray(flat)
+        varying = np.nonzero(np.ptp(flat, axis=0) > 1e-9)[0].astype(np.int32)
+        return keys, varying
+
+    @property
+    def privileged_obs_size(self) -> int:
+        return sum(self.privileged_layout.values())
+
     def obs_slice(self, name: str) -> slice:
         """Slice of block `name` in the observation vector."""
         start = self.obs_offset(name)
@@ -632,6 +671,7 @@ class ErhuEnv(MjxEnv):
             **utils_noise.init_noise_info(self.obs_noise, noise_rng),
         }
         obs = self._get_obs(data, info, model)
+        info["privileged_obs"] = self._privileged_obs(data, info)
         reward, done = jp.asarray(0.0, dtype=jp.float32), jp.asarray(0.0, dtype=jp.float32)
         # metrics dict must match step()'s structure so wrappers that scan
         # over state (e.g. EpisodeWrapper's action_repeat) see a consistent
@@ -651,6 +691,52 @@ class ErhuEnv(MjxEnv):
         }
         return State(data, obs, reward, done, metrics, info)
 
+    def _pose_block(self, data: mjx.Data) -> jax.Array:
+        """The 16-wide erhu/bow pose block: sound_box_rel(3), rel_quat(4),
+        frog/tip/mid_rel(3 each)."""
+        sound_box_rel = self._relative(data.xpos[self._sound_box_id], self._base_id, data)
+
+        frog, tip, mid, _ = self._bow_geometry(data)
+        frog_rel = self._relative(frog, self._erhu_root_id, data)
+        tip_rel = self._relative(tip, self._erhu_root_id, data)
+        mid_rel = self._relative(mid, self._erhu_root_id, data)
+
+        bow_quat = mat_to_quat(data.xmat[self._bow_link1_id].reshape(3, 3))
+        erhu_quat = mat_to_quat(data.xmat[self._erhu_root_id].reshape(3, 3))
+        rel_quat = quat_mul(quat_conj(erhu_quat), bow_quat)
+        return jp.concatenate([sound_box_rel, rel_quat, frog_rel, tip_rel, mid_rel])
+
+    def _privileged_obs(self, data: mjx.Data, info: Dict[str, Any]) -> jax.Array:
+        """Critic-only observation: noise-free simulator state the policy
+        can't see but has to infer from history -- true proprioception, the
+        erhu/bow poses (whatever `observe_poses` says), contact/audio state
+        and this episode's randomization. Layout: `privileged_layout`.
+
+        Only a training-time critic (agents/recurrent_ppo_agent.py) reads
+        it, so hardware never needs to produce it."""
+        if self._priv_dr_keys:
+            dr_flat, _ = ravel_pytree({k: info["dr_params"][k] for k in self._priv_dr_keys})
+            dr_flat = dr_flat[self._priv_dr_idxs]
+        else:
+            dr_flat = jp.zeros((0,))
+        drift_flat, _ = ravel_pytree(info["erhu_drift"])
+        contact_state = jp.stack([
+            info["bow_a_force_ema"],
+            info["bow_vel_ema"],
+            info["contact_steps"],
+            self._audio_quality_logit(info["bow_a_force_ema"], info["bow_vel_ema"]),
+        ])
+        calib = jp.stack([info["audio_calib"]["gain"], info["audio_calib"]["bias"]])
+        return jp.concatenate([
+            data.qpos[self._obs_qpos_idxs],
+            data.qvel[self._obs_qvel_idxs],
+            self._pose_block(data),
+            contact_state,
+            calib,
+            drift_flat,
+            dr_flat,
+        ]).astype(jp.float32)
+
     def _get_obs(self, data: mjx.Data, info: Dict[str, Any], model: mjx.Model = None) -> jax.Array:
         model = self.mjx_model if model is None else model
         # qpos/qvel include the bow_frog_hinge -- see the
@@ -660,19 +746,7 @@ class ErhuEnv(MjxEnv):
 
         # Erhu/bow pose blocks, only when `observe_poses` -- see the
         # `obs_layout` comment in __init__.
-        pose = []
-        if self.observe_poses:
-            sound_box_rel = self._relative(data.xpos[self._sound_box_id], self._base_id, data)
-
-            frog, tip, mid, _ = self._bow_geometry(data)
-            frog_rel = self._relative(frog, self._erhu_root_id, data)
-            tip_rel = self._relative(tip, self._erhu_root_id, data)
-            mid_rel = self._relative(mid, self._erhu_root_id, data)
-
-            bow_quat = mat_to_quat(data.xmat[self._bow_link1_id].reshape(3, 3))
-            erhu_quat = mat_to_quat(data.xmat[self._erhu_root_id].reshape(3, 3))
-            rel_quat = quat_mul(quat_conj(erhu_quat), bow_quat)
-            pose = [sound_box_rel, rel_quat, frog_rel, tip_rel, mid_rel]
+        pose = [self._pose_block(data)] if self.observe_poses else []
 
         bow_x = self._bow_stroke_position(data)
         desired_velocity, desired_pressure = desired_velocity_and_pressure(
@@ -927,6 +1001,7 @@ class ErhuEnv(MjxEnv):
         info.update(utils_noise.step_noise_info(info, self.obs_noise))
 
         obs = self._get_obs(data, info, model)
+        info["privileged_obs"] = self._privileged_obs(data, info)
 
         # Resample the scripted reference stroke's segment for next step,
         # once the bow's real position has come within `traj_margin` of

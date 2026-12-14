@@ -57,6 +57,10 @@ class Wrapper(MjxEnv):
         return self.env.observation_size
 
     @property
+    def privileged_obs_size(self):
+        return self.env.privileged_obs_size
+
+    @property
     def unwrapped(self) -> MjxEnv:
         e = self.env
         while isinstance(e, Wrapper):

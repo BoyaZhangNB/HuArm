@@ -87,8 +87,7 @@ import yaml
 from mujoco import mjx
 
 from agents.obs_normalizer import RunningNorm
-from agents.ppo_agent import PPOAgent
-from agents.sac_agent import SACAgent
+from agents.factory import PARAM_KEYS, build_agent as _factory_build_agent
 from envs.erhu_env import ErhuEnv
 from training_interface import Agent
 # The UDP receiver and the obs desired_velocity/desired_pressure patching
@@ -104,9 +103,8 @@ from teleop import (
 )
 from utils import MetricsLogger, print_jp_dict
 
-# Same algo -> (agent class, train_state param key) mapping train.py uses.
-AGENT_CLASSES = {"ppo": PPOAgent, "sac": SACAgent}
-PARAM_KEYS = {"ppo": "params", "sac": "actor_params"}
+# algo -> train_state param key: the same mapping train.py uses, from
+# agents/factory.py.
 DEFAULT_CHECKPOINTS = {
     "ppo": "checkpoints/model_latest",
     "sac": "checkpoints/sac_model_latest",
@@ -159,15 +157,17 @@ def load_checkpoint_config(checkpoint_path: Path) -> dict | None:
         return yaml.safe_load(f)
 
 
-def build_agent(algo: str, obs_size: int, action_size: int, agent_cfg: dict | None = None) -> Agent:
-    agent_kwargs = dict(agent_cfg or {})
-    if algo == "sac":
-        # Inference never calls SACAgent.update(), so the (obs_size *
-        # buffer_capacity)-sized replay buffer agent.init() would otherwise
-        # allocate (500_000 by default) is pure waste here -- shrink it to
-        # the minimum instead of paying for training-only state.
-        agent_kwargs["buffer_capacity"] = 1
-    return AGENT_CLASSES[algo](obs_size=obs_size, action_size=action_size, **agent_kwargs)
+def build_agent(algo: str, obs_size: int, action_size: int, agent_cfg: dict | None = None,
+                privileged_obs_size: int = 0) -> Agent:
+    """agents/factory.py's agent for `algo` + `agent_cfg["memory"]`, minus
+    training-only state (SAC's replay buffer). `privileged_obs_size` only
+    shapes a privileged critic's params, which have to match the checkpoint
+    to restore even though inference never runs the critic."""
+    agent, _ = _factory_build_agent(
+        algo, obs_size, action_size, agent_cfg,
+        privileged_obs_size=privileged_obs_size, inference=True,
+    )
+    return agent
 
 
 def load_policy(agent: Agent, algo: str, checkpoint_path: Path, seed: int = 0) -> Any:
@@ -200,7 +200,7 @@ def parse_args() -> argparse.Namespace:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "--algo", choices=sorted(AGENT_CLASSES), default=None,
+        "--algo", choices=sorted(PARAM_KEYS), default=None,
         help="Policy architecture the checkpoint was trained with. Default: the `algo` in "
              "the checkpoint's saved training config, else ppo.",
     )
@@ -301,7 +301,12 @@ def main() -> None:
     env_kwargs["episode_time_limit"] = args.episode_time_limit
     env_kwargs["dr_pool_size"] = 32
     env = ErhuEnv(**env_kwargs)
-    agent = build_agent(args.algo, env.observation_size, env.action_size, cfg.get("agent"))
+    agent = build_agent(args.algo, env.observation_size, env.action_size, cfg.get("agent"),
+                        privileged_obs_size=env.privileged_obs_size)
+    # A recurrent (agent.memory: gru) policy's hidden state, carried step to
+    # step and zeroed on every reset; None for feed-forward policies.
+    recurrent = getattr(agent, "recurrent", False)
+    carry = agent.init_carry(1)[0] if recurrent else None
 
     print(f"Loading {args.algo} checkpoint from {args.checkpoint}...")
     train_state = load_policy(agent, args.algo, args.checkpoint, seed=args.seed)
@@ -369,9 +374,11 @@ def main() -> None:
         print("Press Enter at any time to reset the simulation.")
 
         def do_reset() -> None:
-            nonlocal state, rng, start, next_log, metrics_logger
+            nonlocal state, rng, start, next_log, metrics_logger, carry
             rng, reset_rng = jax.random.split(rng)
             state = env.reset(reset_rng)
+            if recurrent:
+                carry = agent.init_carry(1)[0]
             mjx.get_data_into(data, model, state.pipeline_state)
             viewer.sync()
             start = time.time()
@@ -425,7 +432,12 @@ def main() -> None:
                     command_velocity = float(obs[desired_vp_idx])
                     command_pressure = float(obs[desired_vp_idx + 1])
                 rng, act_rng = jax.random.split(rng)
-                action, _ = agent.act(train_state, obs, act_rng, deterministic=deterministic)
+                if recurrent:
+                    action, extra = agent.act(train_state, obs, act_rng,
+                                              deterministic=deterministic, carry=carry)
+                    carry = extra["carry"]
+                else:
+                    action, _ = agent.act(train_state, obs, act_rng, deterministic=deterministic)
                 if args.verbose:
                     print(f"Action: {action}")
 

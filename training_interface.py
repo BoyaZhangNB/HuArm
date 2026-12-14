@@ -74,6 +74,47 @@ class Agent(Protocol):
         ...
 
 
+# Optional extensions to the protocol above. Agents that don't opt in (plain
+# feed-forward PPOAgent/SACAgent) are driven exactly as before.
+#
+#   recurrent = True
+#       The agent carries memory across steps. It must provide
+#       `init_carry(num_envs) -> carry` (a pytree of zeros, leading dim
+#       num_envs) and accept `act(..., carry=carry)`, returning the updated
+#       carry in `extra["carry"]`. rollout()/eval() zero each env's carry when
+#       its episode ends, and rollout() records the carry each step *started*
+#       from in `extra["carry_in"]`, so update() can replay sequences from it.
+#
+#   uses_privileged_obs = True
+#       The agent's critic reads `state.info["privileged_obs"]` (noise-free
+#       sim state the policy never sees). rollout() records it per step in
+#       `extra["critic_obs"]`, and the final state's in
+#       `extra["bootstrap_critic_obs"]` (shape (num_envs, P), no time axis)
+#       for the GAE bootstrap value.
+
+def _is_recurrent(agent) -> bool:
+    return bool(getattr(agent, "recurrent", False))
+
+
+def _uses_privileged_obs(agent) -> bool:
+    return bool(getattr(agent, "uses_privileged_obs", False))
+
+
+def _reset_carry(carry, done: jax.Array):
+    """Zero each env's carry wherever `done` is set. Under AutoResetWrapper a
+    set `done` means `state.obs` is already the first obs of a new episode,
+    so the memory of the finished one must not leak into it."""
+    def mask(h):
+        d = jp.reshape(done, done.shape + (1,) * (h.ndim - done.ndim)) > 0
+        return jp.where(d, jp.zeros_like(h), h)
+    return jax.tree_util.tree_map(mask, carry)
+
+
+def init_carry(agent, num_envs: int):
+    """`agent.init_carry(num_envs)` for recurrent agents, else None."""
+    return agent.init_carry(num_envs) if _is_recurrent(agent) else None
+
+
 def rollout(
     env: MjxEnv,
     agent: Agent,
@@ -81,15 +122,29 @@ def rollout(
     state: State,
     rng: jax.Array,
     n_steps: int,
-) -> Tuple[State, Transition, jax.Array]:
+    carry: Any = None,
+) -> Tuple[State, Transition, jax.Array, Any]:
     """Collect `n_steps` of (vectorized) transitions by alternating
     agent.act() and env.step(). Works for any env/agent satisfying the
-    interfaces above -- this function never needs to change."""
+    interfaces above. `carry` is a recurrent agent's memory (None
+    otherwise); the updated one is returned last."""
+    recurrent = _is_recurrent(agent)
+    privileged = _uses_privileged_obs(agent)
 
-    def scan_fn(carry, _):
-        state, rng = carry
+    def scan_fn(scan_carry, _):
+        state, rng, carry = scan_carry
         rng, act_rng = jax.random.split(rng)
-        action, extra = agent.act(train_state, state.obs, act_rng)
+        if recurrent:
+            carry = _reset_carry(carry, state.done)
+            action, extra = agent.act(train_state, state.obs, act_rng, carry=carry)
+            extra = dict(extra)
+            new_carry = extra.pop("carry")
+            extra["carry_in"] = carry
+        else:
+            action, extra = agent.act(train_state, state.obs, act_rng)
+            new_carry = carry
+        if privileged:
+            extra = {**extra, "critic_obs": state.info["privileged_obs"]}
         next_state = env.step(state, action)
         transition = Transition(
             obs=state.obs,
@@ -100,12 +155,16 @@ def rollout(
             truncation=next_state.truncation,
             extra=extra,
         )
-        return (next_state, rng), transition
+        return (next_state, rng, new_carry), transition
 
-    (state, rng), transitions = jax.lax.scan(
-        scan_fn, (state, rng), None, length=n_steps
+    (state, rng, carry), transitions = jax.lax.scan(
+        scan_fn, (state, rng, carry), None, length=n_steps
     )
-    return state, transitions, rng
+    if privileged:
+        transitions = transitions.replace(extra={
+            **transitions.extra, "bootstrap_critic_obs": state.info["privileged_obs"],
+        })
+    return state, transitions, rng, carry
 
 def eval(env, agent, train_state, rng, n_episodes, max_steps=2000):
     """Evaluate the agent on a vectorized, autoresetting env until at least
@@ -141,17 +200,25 @@ def eval(env, agent, train_state, rng, n_episodes, max_steps=2000):
     length_sum = jp.zeros((), dtype=jp.int32)
     episode_count = jp.zeros((), dtype=jp.int32)
     step = jp.zeros((), dtype=jp.int32)
+    recurrent = _is_recurrent(agent)
+    # None for feed-forward agents -- an empty pytree in the loop carry.
+    mem = init_carry(agent, num_envs)
 
     def cond_fn(carry):
-        *_, episode_count, step = carry
+        *_, episode_count, step, _mem = carry
         return jp.logical_and(episode_count < n_episodes, step < max_steps)
 
     def body_fn(carry):
         (state, rng, ep_return, ep_reward_terms, ep_len, return_sum, reward_terms_sum,
-         length_sum, episode_count, step) = carry
+         length_sum, episode_count, step, mem) = carry
 
         rng, act_rng = jax.random.split(rng)
-        action, _ = agent.act(train_state, state.obs, act_rng, deterministic=True)
+        if recurrent:
+            mem = _reset_carry(mem, state.done)
+            action, extra = agent.act(train_state, state.obs, act_rng, deterministic=True, carry=mem)
+            mem = extra["carry"]
+        else:
+            action, _ = agent.act(train_state, state.obs, act_rng, deterministic=True)
         state = env.step(state, action)
 
         ep_return = ep_return + state.reward
@@ -173,14 +240,14 @@ def eval(env, agent, train_state, rng, n_episodes, max_steps=2000):
         ep_len = jp.where(done, 0, ep_len)
 
         return (state, rng, ep_return, ep_reward_terms, ep_len, return_sum, reward_terms_sum,
-                length_sum, episode_count, step + 1)
+                length_sum, episode_count, step + 1, mem)
 
     (state, rng, ep_return, ep_reward_terms, ep_len, return_sum, reward_terms_sum,
-     length_sum, episode_count, step) = jax.lax.while_loop(
+     length_sum, episode_count, step, mem) = jax.lax.while_loop(
         cond_fn,
         body_fn,
         (state, rng, ep_return, ep_reward_terms, ep_len, return_sum, reward_terms_sum,
-         length_sum, episode_count, step),
+         length_sum, episode_count, step, mem),
     )
 
     denom = jp.maximum(episode_count, 1)
@@ -204,6 +271,10 @@ def train(
     eval_rng: jax.Array = None,
     eval_max_steps: int = None,
     checkpoint_fn: Callable[[int, Any, Dict[str, jax.Array]], None] = None,
+    init_train_state: Any = None,
+    start_iteration: int = 0,
+    save_fn: Callable[[int, Any, jax.Array], None] = None,
+    save_interval: int = None,
 ) -> Any:
     """Generic train loop: rollout -> update -> repeat. Swap `agent` to
     swap the entire learning algorithm; nothing else here changes.
@@ -230,20 +301,42 @@ def train(
     caller-supplied hook (rather than baking in a save path/format here)
     since only the caller knows which key its agent's train_state stores
     params under and where checkpoints should go.
+
+    Resuming: `init_train_state`, if given, is used as the starting
+    train_state *as-is* (params, optimizer state, obs_norm, replay buffer...
+    -- whatever the agent keeps), instead of `agent.init()` +
+    `init_train_state_overrides`; `rng` should then be the training rng
+    saved alongside it and `start_iteration` the next iteration to run, so
+    the loop continues at `range(start_iteration, num_iterations)`. The env
+    is reset fresh (and a recurrent agent's carry zeroed) on resume: env
+    state isn't checkpointed, which just costs one episode boundary.
+
+    `save_fn`, if given, is called as `save_fn(next_iteration, train_state,
+    rng)` every `save_interval` iterations and once more when training ends
+    (normally or via Ctrl-C), with exactly the values a later call
+    `train(init_train_state=train_state, rng=rng,
+    start_iteration=next_iteration)` needs to pick up where this one left
+    off.
     """
 
     rng, init_rng, reset_rng = jax.random.split(rng, 3)
-    train_state = agent.init(init_rng)
-    if init_train_state_overrides:
-        train_state = {**train_state, **init_train_state_overrides}
+    if init_train_state is not None:
+        train_state = init_train_state
+    else:
+        train_state = agent.init(init_rng)
+        if init_train_state_overrides:
+            train_state = {**train_state, **init_train_state_overrides}
     state = env.reset(reset_rng)
+    # Recurrent agents' memory, carried alongside the env state across
+    # iterations (episodes span rollouts); None for feed-forward agents.
+    carry = init_carry(agent, state.done.shape[0])
 
-    def _train_step(train_state, state, rng):
-        state, batch, rng = rollout(
-                    env, agent, train_state, state, rng, steps_per_iteration
+    def _train_step(train_state, state, rng, carry):
+        state, batch, rng, carry = rollout(
+                    env, agent, train_state, state, rng, steps_per_iteration, carry
                 )
         train_state, metrics = agent.update(train_state, batch)
-        return train_state, state, rng, metrics
+        return train_state, state, rng, carry, metrics
 
     _train_step = jax.jit(_train_step)
 
@@ -260,9 +353,26 @@ def train(
 
     _eval = jax.jit(_eval_fn)
 
+    # Iteration the loop would run next -- advanced right after each
+    # _train_step, so (train_state, rng, next_it) always stay consistent for
+    # save_fn even if Ctrl-C lands mid-eval/log.
+    next_it = start_iteration
+    last_saved_it = None
+
+    def _save():
+        nonlocal last_saved_it
+        if save_fn is not None and last_saved_it != next_it:
+            save_fn(next_it, train_state, rng)
+            last_saved_it = next_it
+
     try:
-        for it in tqdm(range(num_iterations), desc="Training", unit="iter"):
-            train_state, state, rng, metrics = _train_step(train_state, state, rng)
+        for it in tqdm(
+            range(start_iteration, num_iterations),
+            desc="Training", unit="iter",
+            initial=start_iteration, total=num_iterations,
+        ):
+            train_state, state, rng, carry, metrics = _train_step(train_state, state, rng, carry)
+            next_it = it + 1
 
             if it % eval_interval == 0:
                 eval_metrics = _eval(train_state, eval_rng)
@@ -274,7 +384,11 @@ def train(
                     checkpoint_fn(it, train_state, eval_metrics)
 
             log_fn(it, metrics)
+
+            if save_interval and next_it % save_interval == 0:
+                _save()
     except KeyboardInterrupt:
         print("\n[WARNING] Training interrupted by user.")
 
+    _save()
     return train_state

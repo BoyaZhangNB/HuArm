@@ -131,7 +131,7 @@ not currently have.
 per episode into `state.info["audio_calib"]`. A real sound classifier is
 never perfectly calibrated, so the observed `audio_quality` is
 `s_obs = sigmoid(a * logit + b)` with `logit = (F - F_b(v)) / w`, where
-`a ~ U(0.7, 1.3)` (`dr_config.audio_logit_gain_range`: classifier over/under
-confident) and `b ~ U(-0.4, 0.4)` (`audio_logit_bias_range`: classifier
+`a ~ U(0.9, 1.1)` (`dr_config.audio_logit_gain_range`: classifier over/under
+confident) and `b ~ U(-0.1, 0.1)` (`audio_logit_bias_range`: classifier
 biased toward calling strokes bad/good). `metrics["audio_quality"]` stays the
 true, uncalibrated `s`. `dr_config: {enabled: false}` sets `a = 1, b = 0`.

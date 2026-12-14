@@ -102,8 +102,8 @@ class DomainRandConfig:
     # ranges above these are not multiplicative on a model value: `a` scales
     # the bad-stroke logit (over/under-confident classifier), `b` is added to
     # it (biased towards calling strokes bad/good).
-    audio_logit_gain_range: Tuple[float, float] = (0.7, 1.3)   # a
-    audio_logit_bias_range: Tuple[float, float] = (-0.4, 0.4)  # b
+    audio_logit_gain_range: Tuple[float, float] = (0.9, 1.1)   # a
+    audio_logit_bias_range: Tuple[float, float] = (-0.1, 0.1)  # b
 
     @classmethod
     def from_dict(cls, overrides: Mapping[str, Any] = None) -> "DomainRandConfig":

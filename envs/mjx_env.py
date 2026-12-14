@@ -150,5 +150,11 @@ class MjxEnv(abc.ABC):
         return int(state.obs.shape[-1])
 
     @property
+    def privileged_obs_size(self) -> int:
+        """Width of `State.info["privileged_obs"]` (critic-only state), or
+        0 if the env provides none."""
+        return 0
+
+    @property
     def backend(self) -> str:
         return "mjx"
