@@ -65,9 +65,16 @@ def find_resume_dir(path: Path) -> Path | None:
 def save_resume_checkpoint(resume_dir, checkpointer, next_iteration, train_state, rng, extra_meta):
     """Write everything `train()` needs to continue: the full train_state and
     rng (orbax, under resume_dir/state), then resume.json. The json goes last,
-    once the state is fully on disk, so it never points at a partial save."""
+    once the state is fully on disk, so it never points at a partial save.
+    Top-level zero-size arrays (SAC's empty `off_*` demo buffer when there
+    are no demos) are left out -- orbax refuses to write them -- and
+    load_resume_checkpoint rebuilds them from the template."""
     resume_dir.mkdir(parents=True, exist_ok=True)
-    checkpointer.save(resume_dir / "state", {"train_state": train_state, "rng": rng}, force=True)
+    to_save = {
+        k: v for k, v in train_state.items()
+        if not (isinstance(v, jax.Array) and v.size == 0)
+    }
+    checkpointer.save(resume_dir / "state", {"train_state": to_save, "rng": rng}, force=True)
     checkpointer.wait_until_finished()
     meta = {"next_iteration": int(next_iteration), **extra_meta}
     tmp = resume_dir / (RESUME_META + ".tmp")
@@ -87,6 +94,14 @@ def load_resume_checkpoint(resume_dir, template_train_state, rng_template):
     stored = getattr(stored, "tree", stored)["train_state"]
 
     template = dict(template_train_state)
+    # Arrays saved as empty were left out of the checkpoint; take them from
+    # the template (zero-size, so there is no data to restore).
+    empty = {
+        k: v for k, v in template.items()
+        if isinstance(v, jax.Array) and v.size == 0 and k not in stored
+    }
+    for k in empty:
+        del template[k]
     for k, v in template.items():
         if isinstance(v, jax.Array) and k in stored and hasattr(stored[k], "shape"):
             if tuple(stored[k].shape) != v.shape:
@@ -97,7 +112,7 @@ def load_resume_checkpoint(resume_dir, template_train_state, rng_template):
     )
     restored = checkpointer.restore(state_dir, abstract)
     meta = json.loads((resume_dir / RESUME_META).read_text())
-    return restored["train_state"], restored["rng"], meta
+    return {**restored["train_state"], **empty}, restored["rng"], meta
 
 
 def load_params_checkpoint(agent, param_key, path: Path, seed: int) -> dict:
