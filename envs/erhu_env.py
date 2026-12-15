@@ -55,6 +55,13 @@ def maybe_resample_traj(
     return utils_traj.maybe_resample(info, x, v_limit, p_min, p_max, margin=margin)
 
 
+def traj_segment_reached(info: Dict[str, Any], x: jax.Array, margin: float) -> jax.Array:
+    """True on the step the bow reaches the current segment's target bow
+    point -- the same test `maybe_resample_traj` resamples on."""
+    # return jp.asarray(False)  # sine backend: no targets
+    return utils_traj.segment_reached(info, x, margin)
+
+
 def desired_velocity_and_pressure(
     data, info: Dict[str, Any], x: jax.Array, v_limit: jax.Array, p_min: jax.Array, p_max: jax.Array
 ) -> Tuple[jax.Array, jax.Array]:
@@ -253,6 +260,7 @@ class ErhuEnv(MjxEnv):
             velocity=1.0,
             pressure=1.0,
             contact_duration=0.5,
+            bow_point=10.0,
             action_smoothness=0.5,
             bow_flat=0.2,
             bow_touch=0.2,
@@ -832,8 +840,12 @@ class ErhuEnv(MjxEnv):
             data, info, bow_x, self.traj_v_limit, self.traj_p_min, self.traj_p_max
         )
         forbidden_dist = forbidden_area_distance(model, data)
+        # `info` still holds this step's (pre-resample) segment, so this is
+        # exactly the arrival `maybe_resample_traj` acts on at the end of step().
+        reached = traj_segment_reached(info, bow_x, self.traj_margin)
 
         return dict(
+            reached=reached,
             max_contact_force=max_contact_force,
             bow_a_force=bow_a_force,
             bow_a_force_ema=bow_a_force_ema,
@@ -865,6 +877,14 @@ class ErhuEnv(MjxEnv):
         filtered, see `_step_kinematics`) vs. desired pressure."""
         err = (k["bow_a_force_ema"] - k["desired_pressure"]) * self.pressure_kernel_scale
         return 1.0 / (1.0 + jp.square(err))
+
+    def _reward_bow_point(self, k: Dict[str, jax.Array]) -> jax.Array:
+        """Sparse bonus on the step the bow reaches the current segment's
+        target bow point (the same arrival test that triggers resampling).
+        Gated on hair/string contact so lifting the bow and sliding it over
+        doesn't pay. Each new target is >= utils_traj._MIN_STROKE away, so
+        every bonus takes real travel."""
+        return jp.where(k["reached"] & (k["touching"] > 0), 1.0, 0.0)
 
     def _reward_contact_duration(self, k: Dict[str, jax.Array]) -> jax.Array:
         """Bonus for sustained (not just momentary) hair-string contact."""
@@ -926,6 +946,7 @@ class ErhuEnv(MjxEnv):
             "velocity": self._reward_velocity(k),
             "pressure": self._reward_pressure(k),
             "contact_duration": self._reward_contact_duration(k),
+            "bow_point": self._reward_bow_point(k),
             "action_smoothness": self._reward_action_smoothness(action, info),
             "bow_flat": self._reward_bow_flat(data, k),
             "bow_touch": self._reward_bow_touch_box(data, k),

@@ -45,7 +45,7 @@ agent:
   max_grad_norm: 0.5
 
 train:
-  num_iterations: 1000
+  num_iterations: 300
   steps_per_iteration: 120   # multiple of bptt_len
   eval_interval: 20
   eval_episodes: 16

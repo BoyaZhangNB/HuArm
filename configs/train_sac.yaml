@@ -44,5 +44,5 @@ train:
   eval_interval: 10
   eval_episodes: 16
   live_plot: false
-  metrics_path: metrics_sac_traj_pos.png
-  checkpoint_path: checkpoints/sac_model_pos_ctrl_traj_delta0.1
+  metrics_path: metrics_sac_v3.png
+  checkpoint_path: checkpoints/sac_model_v3

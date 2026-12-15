@@ -212,6 +212,15 @@ def query_traj(
     return velocity, pressure
 
 
+def segment_reached(info: Dict[str, jax.Array], x: jax.Array, margin: float = 0.02) -> jax.Array:
+    """True once the real bow position `x` is within `margin` of the current
+    segment's target, or has overshot it (see `_overshot`) -- the arrival
+    test that triggers `maybe_resample`, and that `ErhuEnv` rewards."""
+    return (jp.abs(x - info["traj_target"]) < margin) | _overshot(
+        info["traj_x0"], info["traj_target"], x
+    )
+
+
 def maybe_resample(
     info: Dict[str, jax.Array],
     x: jax.Array,
@@ -229,9 +238,7 @@ def maybe_resample(
     step's reward/obs, so the resampled state is ready for the next step
     (mirrors how `ErhuEnv.step` updates `info["prev_bow_mid"]`).
     """
-    reached = (jp.abs(x - info["traj_target"]) < margin) | _overshot(
-        info["traj_x0"], info["traj_target"], x
-    )
+    reached = segment_reached(info, x, margin)
 
     # Always draw a candidate next segment (a handful of uniform samples)
     # and select it only where `reached` -- branch-free and jit/vmap-safe.
