@@ -47,7 +47,7 @@ agent:
 train:
   num_iterations: 300
   steps_per_iteration: 120   # multiple of bptt_len
-  eval_interval: 20
+  eval_interval: 10
   eval_episodes: 16
   live_plot: false
   metrics_path: metrics_ppo_gru.png

@@ -107,6 +107,9 @@ DEFAULT_OBS_NOISE = {
     # erhu/bow poses, m -- vision-estimated at inference time, so a jittery
     # reading on top of a slowly drifting calibration offset
     "pose": ({"kind": "white", "scale": 0.002}, {"kind": "pink", "scale": 0.004}),
+    # bow height above the sound box's top, m -- derived from the same
+    # vision-estimated poses, so the same noise model
+    "bow_height": ({"kind": "white", "scale": 0.002}, {"kind": "pink", "scale": 0.004}),
 }
 
 
@@ -192,6 +195,7 @@ class ErhuEnv(MjxEnv):
         bam_params: str = None, # bam m6 params JSON; default huarm/actuators/feetech_sts3215_12V_m6.json.
         observe_poses: bool = False, # include the erhu/bow pose blocks in the observation -- see `_get_obs`.
         observe_audio_quality: bool = True, # include the bad-stroke probability -- see `_audio_quality`.
+        observe_bow_height: bool = True, # include the bow's height above the sound box top -- see `_bow_height_above_box`.
         audio_force_floor: float = 2.0, # N, breakdown force at slow bow speeds (F_floor).
         audio_force_per_speed: float = 25.0, # N per m/s, slope of the breakdown force with bow speed (k).
         audio_width: float = 0.25, # N, sigmoid width of the bad-stroke transition (w).
@@ -252,6 +256,7 @@ class ErhuEnv(MjxEnv):
         self.max_frog_torque_delta = max_frog_torque_delta
         self.observe_poses = observe_poses
         self.observe_audio_quality = observe_audio_quality
+        self.observe_bow_height = observe_bow_height
         self.audio_force_floor = audio_force_floor
         self.audio_force_per_speed = audio_force_per_speed
         self.audio_width = audio_width
@@ -385,6 +390,11 @@ class ErhuEnv(MjxEnv):
         if observe_poses:
             # sound_box_rel(3), rel_quat(4), frog/tip/mid_rel(3 each)
             measured["pose"] = 16
+        if observe_bow_height:
+            # bow hair midpoint's height above the sound box top -- see
+            # `_bow_height_above_box`. A single scalar, so unlike "pose" it's
+            # independent of `observe_poses`.
+            measured["bow_height"] = 1
         self.obs_layout = {
             **measured,
             "desired_velocity": 1,
@@ -399,6 +409,8 @@ class ErhuEnv(MjxEnv):
         noise_specs = {**DEFAULT_OBS_NOISE, **(obs_noise or {})}
         if not observe_poses:
             noise_specs.pop("pose", None)
+        if not observe_bow_height:
+            noise_specs.pop("bow_height", None)
         self.obs_noise = utils_noise.ObsNoise(
             sizes=measured, specs=noise_specs, scale=obs_noise_scale,
         )
@@ -545,6 +557,24 @@ class ErhuEnv(MjxEnv):
         offset_local = erhu_root.T @ (mid - target)
         lateral_offset = jp.dot(offset_local, self._lateral_axis_local)
         return jp.clip(lateral_offset / utils_traj.BOW_HALF_LENGTH, -1.0, 1.0)
+
+    def _bow_height_above_box(self, data: mjx.Data) -> jax.Array:
+        """Signed distance (m) from the top of the sound box up to the bow
+        hair's midpoint: positive = bow above the box top, 0 = on it,
+        negative = below it.
+
+        Measured in the `sound_box` body's frame. That frame isn't rotated
+        relative to the erhu; only its cylinder geom is (zaxis="1 0 0"), so
+        the cylinder's axis is the body's local x and the body's local z is
+        the box's own "up". The top of the box -- the highest line of the
+        curved surface the bow lies across -- is therefore local z = radius,
+        along the whole axis. The distance tilts with the erhu (it is along
+        the box's up, not world z), which is a few degrees at most under
+        `utils_dr.sample_erhu_drift`.
+        """
+        _, _, mid, _ = self._bow_geometry(data)
+        mid_local = self._relative(mid, self._sound_box_id, data)
+        return mid_local[2] - self._sound_box_radius
 
     def _sound_box_normal(self, data: mjx.Data) -> jax.Array:
         """Unit normal vector of the sound box's top surface, in world frame. Proxied by the string's normal."""
@@ -695,6 +725,7 @@ class ErhuEnv(MjxEnv):
             "pressure_error": jp.asarray(0.0, dtype=jp.float32),
             "audio_quality": jp.asarray(0.0, dtype=jp.float32),
             "contact": jp.asarray(0.0, dtype=jp.float32),
+            "bow_height": self._bow_height_above_box(data).astype(jp.float32),
             "reward_terms": {name: jp.asarray(0.0, dtype=jp.float32) for name in self.reward_weights},
         }
         return State(data, obs, reward, done, metrics, info)
@@ -755,6 +786,8 @@ class ErhuEnv(MjxEnv):
         # Erhu/bow pose blocks, only when `observe_poses` -- see the
         # `obs_layout` comment in __init__.
         pose = [self._pose_block(data)] if self.observe_poses else []
+        bow_height = ([jp.reshape(self._bow_height_above_box(data), (1,))]
+                      if self.observe_bow_height else [])
 
         bow_x = self._bow_stroke_position(data)
         desired_velocity, desired_pressure = desired_velocity_and_pressure(
@@ -765,6 +798,7 @@ class ErhuEnv(MjxEnv):
         obs = jp.concatenate([
             qpos, qvel,
             *pose,
+            *bow_height,
             jp.reshape(desired_velocity, (1,)), jp.reshape(desired_pressure, (1,)),
             jp.reshape(forbidden_dist, (1,)),
             # Commanded bow_frog_hinge torque (N*m) that action[5] is a
@@ -843,9 +877,11 @@ class ErhuEnv(MjxEnv):
         # `info` still holds this step's (pre-resample) segment, so this is
         # exactly the arrival `maybe_resample_traj` acts on at the end of step().
         reached = traj_segment_reached(info, bow_x, self.traj_margin)
+        bow_height = self._bow_height_above_box(data)
 
         return dict(
             reached=reached,
+            bow_height=bow_height,
             max_contact_force=max_contact_force,
             bow_a_force=bow_a_force,
             bow_a_force_ema=bow_a_force_ema,
@@ -901,9 +937,9 @@ class ErhuEnv(MjxEnv):
         return -jp.square(jp.dot(k["bow_axis"], normal)) # both are unit vectors
 
     def _reward_bow_touch_box(self, data: mjx.Data, k: Dict[str, jax.Array]) -> jax.Array:
-        """Bow should ride at the top surface of (the curve top surface of) the sound box."""
-        mid_local = self._relative(k["mid"], self._sound_box_id, data)
-        err = (mid_local[2] - self._sound_box_radius) / self._sound_box_radius
+        """Bow should ride at the top surface of (the curve top surface of)
+        the sound box -- see `_bow_height_above_box`."""
+        err = k["bow_height"] / self._sound_box_radius
         return 1.0 / (1.0 + jp.square(err))
 
     def _reward_contact_penalty(self, k: Dict[str, jax.Array]) -> jax.Array:
@@ -1050,6 +1086,7 @@ class ErhuEnv(MjxEnv):
             "pressure_error": k["bow_a_force_ema"] - k["desired_pressure"],
             "audio_quality": self._audio_quality(k["bow_a_force_ema"], k["bow_vel_ema"]).astype(jp.float32),
             "contact": k["touching"].astype(jp.float32),
+            "bow_height": k["bow_height"].astype(jp.float32),
             "reward_terms": terms,
         }
 

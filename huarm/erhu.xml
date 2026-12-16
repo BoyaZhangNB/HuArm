@@ -4,6 +4,14 @@
     <flag contact="enable"/>
   </option>
 
+  <!-- Default free camera (mjCAMERA_FREE): the viewer opens looking at
+       `center` from `extent`-scaled distance at this azimuth/elevation.
+       Framed on the arm, bow and erhu (x 0..0.4, y 0..0.5, z 0.65..1.25). -->
+  <statistic center="0.22 0.22 0.9" extent="0.8"/>
+  <visual>
+    <global azimuth="135" elevation="-25"/>
+  </visual>
+
   <default>
     <geom density="750" solref="0.004 1" solimp="0.9 0.95 0.001" contype="1" conaffinity="2"/>
     <joint damping="0.01"/>
